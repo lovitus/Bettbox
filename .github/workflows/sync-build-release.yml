@@ -1,0 +1,1002 @@
+name: Sync, patch, build, sign, and release
+
+on:
+  workflow_call:
+    inputs:
+      upstream_tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Published upstream tag (defaults to the latest stable release)
+        required: false
+        type: string
+      force_rebuild:
+        description: Rebuild and replace assets even when this upstream tag already has a release
+        required: false
+        type: boolean
+        default: true
+      validation_only:
+        description: Build, sign, validate all artifacts and save release candidate without publishing
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: bettbox-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+  SENTRY_BACKEND: none
+
+jobs:
+  prepare:
+    name: Resolve, patch, and test upstream source
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      package_tag: ${{ steps.patch.outputs.package_tag }}
+      upstream_sha: ${{ steps.patch.outputs.upstream_sha }}
+      patched_sha: ${{ steps.patch.outputs.patched_sha }}
+    steps:
+      - name: Check out trusted builder
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Run builder self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          python3 -m unittest discover -s tests -v
+
+      - name: Resolve published Bettbox release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+          VALIDATION_ONLY: ${{ inputs.validation_only || false }}
+        run: |
+          set -euo pipefail
+          python3 scripts/upstream_releases.py resolve | tee -a "$GITHUB_OUTPUT"
+
+      - name: Clone exact upstream release and apply reviewed patches
+        id: patch
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.tag }}
+          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git remote add origin https://github.com/appshubcc/Bettbox.git
+          git fetch --depth=1 origin "refs/tags/$UPSTREAM_TAG"
+          git checkout --detach FETCH_HEAD
+
+          version="$(awk '$1 == "version:" {split($2, v, "[+]"); print v[1]}' pubspec.yaml)"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid package version: $version" >&2; exit 1; }
+          if [[ "$PRERELEASE" == false && "$UPSTREAM_TAG" != "v$version" ]]; then
+            echo "Stable tag $UPSTREAM_TAG must match package version $version for in-app downloads" >&2
+            exit 1
+          fi
+          echo "package_tag=v$version" >> "$GITHUB_OUTPUT"
+          upstream_sha="$(git rev-parse HEAD)"
+          git config user.name 'bettbox-builder'
+          git config user.email 'actions@users.noreply.github.com'
+
+          # Keep the reviewed v1.20.3 ancestor blobs available for git am --3way on shallow clones.
+          git fetch --no-tags --depth=1 origin a8c275d9f02244dba7d959c759a7333030e857fa
+
+          shopt -s nullglob
+          patches=(../patches/*.patch)
+          [[ "${#patches[@]}" -eq 3 ]] || { echo "Expected 3 patch files, found ${#patches[@]}" >&2; exit 1; }
+          for patch_file in "${patches[@]}"; do
+            git am --3way "$patch_file"
+          done
+
+          ../scripts/patch-app-links.sh .
+          git add lib/common/constant.dart lib/views/about.dart
+          git commit -m 'chore(builder): point updates and releases to lovitus/Bettbox'
+
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "patched_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go for source verification and core tests
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            source/core/go.sum
+            source/core/Clash.Meta/go.sum
+
+      - name: Verify patch scope, Go formatting, app links, and upstream matrix
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+        run: scripts/verify-source.sh source "$UPSTREAM_SHA"
+
+      - name: Archive pristine patched source before test builds
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: tar --exclude='source/.git' -czf source.tgz source
+
+      - name: Run Go unit and race tests (core and Clash.Meta)
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd source/core
+            go test -count=1 ./...
+            go test -tags with_gvisor -count=1 ./...
+          )
+          (
+            cd source/core/Clash.Meta
+            go test -race -count=1 ./adapter/outboundgroup ./hub/route
+            go test -count=1 ./common/convert/... ./adapter/...
+            go test -tags with_gvisor ./...
+          )
+
+      - name: Set up Rust for editor FFI library in Flutter tests
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Set up Flutter from upstream .fvmrc
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+          cache-key: flutter-:channel:-:version:-prepare-${{ hashFiles('source/pubspec.lock') }}
+          flutter-version-file: 'source/.fvmrc'
+
+      - name: Verify localizations, Dart analysis, and Flutter tests
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        working-directory: source
+        env:
+          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          rm -f "$HOME/.pub-cache/credentials.json"
+          mkdir -p assets/data
+          flutter pub get
+          dart run build_runner build --delete-conflicting-outputs
+          dart run intl_utils:generate
+          git diff --exit-code -- lib/l10n
+          (cd plugins/code_forge/rust && cargo build --release)
+
+          mapfile -t changed_dart < <(git diff --name-only --diff-filter=ACMR "${UPSTREAM_SHA}..HEAD" -- 'lib/*.dart' 'lib/**/*.dart' 'test/*.dart' 'test/**/*.dart')
+          if (( ${#changed_dart[@]} > 0 )); then
+            flutter analyze "${changed_dart[@]}"
+          fi
+
+          mapfile -t changed_tests < <(git diff --name-only --diff-filter=ACMR "${UPSTREAM_SHA}..HEAD" -- 'test/*_test.dart' 'test/**/*_test.dart')
+          test_targets=(
+            test/clash/build_groups_test.dart
+            test/common/patch_yaml_config_test.dart
+          )
+          for t in "${changed_tests[@]}"; do
+            test_targets+=("$t")
+          done
+          mapfile -t unique_tests < <(printf '%s\n' "${test_targets[@]}" | LC_ALL=C sort -u)
+          flutter test "${unique_tests[@]}"
+
+      - name: Upload verified patched source for the build matrix
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.resolve.outputs.tag }}-patched-source
+          path: source.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}${{ matrix.compatible == true && ' compatible' || '' }} ${{ matrix.standard == true && 'Standard' || 'slim' }}
+    needs: prepare
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-24.04
+            arch: arm64
+          - platform: android
+            os: ubuntu-24.04
+            arch: amd64
+          - platform: android
+            os: ubuntu-24.04
+            arch: arm
+          - platform: android
+            os: ubuntu-24.04
+            arch: universal
+          - platform: android
+            os: ubuntu-24.04
+            arch: arm64
+            standard: true
+          - platform: android
+            os: ubuntu-24.04
+            arch: amd64
+            standard: true
+          - platform: android
+            os: ubuntu-24.04
+            arch: arm
+            standard: true
+          - platform: android
+            os: ubuntu-24.04
+            arch: universal
+            standard: true
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+          - platform: windows
+            os: windows-11-arm
+            arch: arm64
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+            compatible: true
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+            standard: true
+          - platform: windows
+            os: windows-11-arm
+            arch: arm64
+            standard: true
+          - platform: windows
+            os: windows-2022
+            arch: amd64
+            compatible: true
+            standard: true
+          - platform: macos
+            os: macos-26
+            arch: arm64
+          - platform: macos
+            os: macos-26
+            arch: amd64
+          - platform: macos
+            os: macos-26
+            arch: arm64
+            standard: true
+          - platform: macos
+            os: macos-26
+            arch: amd64
+            standard: true
+          - platform: linux
+            os: ubuntu-22.04
+            arch: amd64
+          - platform: linux
+            os: ubuntu-24.04-arm
+            arch: arm64
+          - platform: linux
+            os: ubuntu-22.04
+            arch: amd64
+            compatible: true
+          - platform: linux
+            os: ubuntu-22.04
+            arch: amd64
+            standard: true
+          - platform: linux
+            os: ubuntu-24.04-arm
+            arch: arm64
+            standard: true
+          - platform: linux
+            os: ubuntu-22.04
+            arch: amd64
+            compatible: true
+            standard: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out trusted builder scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download patched source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-patched-source
+          path: _source
+
+      - name: Extract patched source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir source
+          tar -xzf _source/source.tgz -C source --strip-components=1
+
+      - name: Enable Git long paths (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Set up Rust (Windows)
+        if: matrix.platform == 'windows'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Set up Rust (Android)
+        if: matrix.platform == 'android'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Set up Rust (Linux)
+        if: matrix.platform == 'linux'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Set up Rust (macOS)
+        if: matrix.platform == 'macos'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: ${{ matrix.arch == 'amd64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+
+      - name: Set up Java (Android)
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            source/android/*.gradle*
+            source/android/**/gradle-wrapper.properties
+
+      - name: Set up Maven Mirror (Android)
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def redirect = { RepositoryHandler repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach { repo ->
+                  def host = repo.url?.host
+                  if (host == 'repo.maven.apache.org' || host == 'repo1.maven.org') {
+                      repo.url = mirror
+                  }
+              }
+          }
+          beforeSettings { settings ->
+              redirect(settings.pluginManagement.repositories)
+              redirect(settings.dependencyResolutionManagement.repositories)
+          }
+          beforeProject { project ->
+              redirect(project.buildscript.repositories)
+              redirect(project.repositories)
+          }
+          EOF
+
+      - name: Set up Android NDK
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_version='28.2.13676358'
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${ndk_version}" >/dev/null 2>&1 || true
+          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${ndk_version}" >> "$GITHUB_ENV"
+
+      - name: Configure Cargo for Android
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          cat > "$cargo_home/config.toml" <<EOF
+          [target.aarch64-linux-android]
+          linker = "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          [target.armv7-linux-androideabi]
+          linker = "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang"
+          [target.x86_64-linux-android]
+          linker = "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
+          [target.i686-linux-android]
+          linker = "${ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-linux-android26-clang"
+          EOF
+
+      - name: Install Linux packaging dependencies
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sed -i 's/azure\.archive\.ubuntu\.com/archive.ubuntu.com/g' /etc/apt/sources.list /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/* 2>/dev/null || true
+          sudo sed -i 's/azure\.ports\.ubuntu\.com/ports.ubuntu.com/g' /etc/apt/sources.list /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/* 2>/dev/null || true
+          for _ in {1..3}; do
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true && break || sleep 5
+          done
+          sudo apt-get install -y -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true --fix-missing libcurl4-openssl-dev ninja-build libgtk-3-dev rpm
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ matrix.compatible == true && '1.24.x' || '1.25.x' }}
+          cache-dependency-path: source/core/go.sum
+
+      - name: Select Xcode 26 (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Set up Flutter
+        if: ${{ !contains(matrix.os, 'arm') }}
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+          cache-key: flutter-:channel:-:version:-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('source/pubspec.lock') }}
+          flutter-version-file: 'source/.fvmrc'
+
+      - name: Set up Flutter (ARM)
+        if: ${{ contains(matrix.os, 'arm') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter_version="$(jq -er '.flutter | select(type == "string" and length > 0)' source/.fvmrc)"
+          flutter_dir="$RUNNER_TEMP/flutter"
+          pub_cache_dir="$HOME/.pub-cache"
+          git clone --depth 1 --branch "$flutter_version" https://github.com/flutter/flutter.git "$flutter_dir"
+          mkdir -p "$pub_cache_dir/bin"
+          if command -v cygpath >/dev/null 2>&1; then
+            echo "FLUTTER_ROOT=$(cygpath -w "$flutter_dir")" >> "$GITHUB_ENV"
+            echo "PUB_CACHE=$(cygpath -w "$pub_cache_dir")" >> "$GITHUB_ENV"
+            for directory in "$flutter_dir/bin" "$flutter_dir/bin/cache/dart-sdk/bin" "$pub_cache_dir/bin"; do
+              cygpath -w "$directory" >> "$GITHUB_PATH"
+            done
+          else
+            echo "FLUTTER_ROOT=$flutter_dir" >> "$GITHUB_ENV"
+            echo "PUB_CACHE=$pub_cache_dir" >> "$GITHUB_ENV"
+            printf '%s\n' "$flutter_dir/bin" "$flutter_dir/bin/cache/dart-sdk/bin" "$pub_cache_dir/bin" >> "$GITHUB_PATH"
+          fi
+          "$flutter_dir/bin/flutter" --version
+
+      - name: Clear Pub cache credentials
+        shell: bash
+        run: rm -f "$HOME/.pub-cache/credentials.json"
+
+      - name: Clean Gradle state (Android)
+        if: matrix.platform == 'android'
+        shell: bash
+        working-directory: source/android
+        run: flutter clean
+
+      - name: Disable Swift Package Manager (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        working-directory: source
+        run: flutter config --no-enable-swift-package-manager
+
+      - name: Disable sing-tun interface forwarding on Windows
+        if: matrix.platform == 'windows'
+        shell: bash
+        working-directory: source/core
+        run: |
+          set -euo pipefail
+          sing_tun_version="$(grep -E 'github\.com/metacubex/sing-tun[[:space:]]+v[^[:space:]]+' go.mod | awk '{print $2}')"
+          go mod download "github.com/metacubex/sing-tun@${sing_tun_version}"
+          mod_cache="$(cygpath -u "$(go env GOMODCACHE)")"
+          tun_file="${mod_cache}/github.com/metacubex/sing-tun@${sing_tun_version}/tun_windows.go"
+          chmod +w "$tun_file"
+          perl -pi -e 's/inetIf\.ForwardingEnabled = true/inetIf.ForwardingEnabled = false/g' "$tun_file"
+          grep -Fq 'inetIf.ForwardingEnabled = false' "$tun_file"
+
+      - name: Build Bettbox (Android, macOS, Linux)
+        if: matrix.platform != 'windows'
+        shell: bash
+        working-directory: source
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN || vars.IPINFO_TOKEN }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart run build_runner build
+          dart setup.dart "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --env ${{ needs.prepare.outputs.prerelease == 'true' && 'pre' || 'stable' }} ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }}
+
+      - name: Build Windows core
+        if: matrix.platform == 'windows'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart run build_runner build
+          dart setup.dart windows --arch "${{ matrix.arch }}" --out core-only ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }}
+
+      - name: Build Windows helper
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        working-directory: source
+        run: |
+          $coreHash = (Get-FileHash libclash/windows/BettboxCore.exe -Algorithm SHA256).Hash.ToLower()
+          dart setup.dart windows --arch "${{ matrix.arch }}" --out helper --core-hash $coreHash ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }}
+
+      - name: Build Windows application
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        working-directory: source
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN || vars.IPINFO_TOKEN }}
+        run: |
+          $coreHash = (Get-FileHash libclash/windows/BettboxCore.exe -Algorithm SHA256).Hash.ToLower()
+          $parts = @('${{ matrix.arch }}')
+          if ('${{ matrix.compatible }}' -eq 'true') { $parts += 'compatible' }
+          if ('${{ matrix.standard }}' -eq 'true') { $parts += 'standard' }
+          $description = $parts -join '-'
+          $flutterArgs = @(
+            "build",
+            "windows",
+            "--release",
+            "--verbose",
+            "--dart-define=CORE_SHA256=$coreHash",
+            "--dart-define=APP_ENV=${{ needs.prepare.outputs.prerelease == 'true' && 'pre' || 'stable' }}",
+            "--dart-define=APP_ASSET_SUFFIX=windows-$description-setup.exe"
+          )
+          if ('${{ matrix.standard }}' -eq 'true') { $flutterArgs += '--dart-define=APP_STANDARD=true' }
+          if ($env:SENTRY_DSN) { $flutterArgs += "--dart-define=SENTRY_DSN=$env:SENTRY_DSN" }
+          if ($env:IPINFO_TOKEN) { $flutterArgs += "--dart-define=IPINFO_TOKEN=$env:IPINFO_TOKEN" }
+          flutter @flutterArgs
+
+      - name: Package Windows installer
+        if: matrix.platform == 'windows'
+        shell: bash
+        working-directory: source
+        run: dart windows/packaging/exe/package_windows.dart --arch "${{ matrix.arch }}" ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }} --env ${{ needs.prepare.outputs.prerelease == 'true' && 'pre' || 'stable' }}
+
+      - name: Verify installed Linux core permissions
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: scripts/verify-linux-packages.sh source
+
+      - name: Prepare macOS signing payload
+        if: matrix.platform == 'macos'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          app='build/macos/Build/Products/Release/Bettbox.app'
+          [[ -d "$app" ]] || { echo 'Bettbox.app was not produced' >&2; exit 1; }
+          dmg_count="$(find dist -maxdepth 1 -type f -name '*.dmg' | wc -l | tr -d ' ')"
+          [[ "$dmg_count" -eq 1 ]] || { echo "Expected one DMG, found $dmg_count" >&2; exit 1; }
+          basename "$(find dist -maxdepth 1 -type f -name '*.dmg' -print -quit)" > macos-dmg-name.txt
+          COPYFILE_DISABLE=1 tar -czf macos-payload.tar.gz \
+            -C build/macos/Build/Products/Release Bettbox.app \
+            -C "$PWD" macos-dmg-name.txt
+
+      - name: Upload raw Android payload
+        if: matrix.platform == 'android'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-android-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
+          path: source/dist
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload raw macOS payload
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
+          path: source/macos-payload.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload Windows and Linux artifacts
+        if: matrix.platform == 'windows' || matrix.platform == 'linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-Bettbox-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.compatible == true && '-compatible' || '' }}${{ matrix.standard == true && '-standard' || '' }}
+          path: source/dist
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+
+  sign-android:
+    name: Sign Android APKs
+    needs: [prepare, build]
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      signing_mode: ${{ steps.sign.outputs.signing_mode }}
+      cert_sha256: ${{ steps.sign.outputs.cert_sha256 }}
+    steps:
+      - name: Check out trusted signing script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download raw Android APKs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-android-*
+          path: raw-android
+          merge-multiple: false
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Sign and verify all Android APKs
+        id: sign
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.package_tag }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
+          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          PR662_ANDROID_SIGNING: ${{ secrets.PR662_ANDROID_SIGNING }}
+          EXPECTED_ANDROID_CERT_SHA256: ${{ vars.EXPECTED_ANDROID_CERT_SHA256 }}
+        run: scripts/sign-android.sh raw-android signed-android "$RELEASE_TAG"
+
+      - name: Upload signed Android APKs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-Bettbox-android-signed
+          path: signed-android/*.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  sign-macos:
+    name: Package and sign macOS ${{ matrix.arch }} ${{ matrix.standard == true && 'Standard' || 'slim' }}
+    needs: [prepare, build]
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+        standard: [false, true]
+    runs-on: macos-26
+    timeout-minutes: 90
+    outputs:
+      signing_mode: ${{ steps.sign.outputs.signing_mode }}
+      notarized: ${{ steps.sign.outputs.notarized }}
+      signing_status: ${{ steps.sign.outputs.signing_status }}
+    steps:
+      - name: Check out trusted signing script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download raw macOS application
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
+          path: raw-macos
+
+      - name: Sign application, rebuild DMG, and notarize if Apple secrets are configured
+        id: sign
+        timeout-minutes: 15
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.package_tag }}
+          DMG_SUFFIX: macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}.dmg
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: scripts/sign-notarize-macos.sh raw-macos signed-macos "Bettbox-${RELEASE_TAG#v}-$DMG_SUFFIX"
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-Bettbox-macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
+          path: signed-macos
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    name: Validate complete release and optionally publish
+    needs: [prepare, build, sign-android, sign-macos]
+    if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted builder
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download all distributable artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: ${{ needs.prepare.outputs.tag }}-Bettbox-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Collect final packages and reject duplicate filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          mkdir dist
+          for artifact in release-artifacts/*; do
+            for file in "$artifact"/*; do
+              name="${file##*/}"
+              [[ -f "$file" && ! -L "$file" && ! -e "dist/$name" ]] || {
+                echo "Unexpected or duplicate release entry: $file" >&2
+                exit 1
+              }
+              mv -- "$file" "dist/$name"
+            done
+          done
+
+      - name: Download patched source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-patched-source
+          path: source-archive
+
+      - name: Validate the complete upstream platform matrix
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.package_tag }}
+        run: scripts/validate-release-assets.sh dist "$RELEASE_TAG"
+
+      - name: Generate source archive, provenance, release notes, and checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PACKAGE_TAG: ${{ needs.prepare.outputs.package_tag }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          PATCHED_SHA: ${{ needs.prepare.outputs.patched_sha }}
+          ANDROID_SIGNING_MODE: ${{ needs.sign-android.outputs.signing_mode }}
+          ANDROID_CERT_SHA256: ${{ needs.sign-android.outputs.cert_sha256 }}
+          MACOS_NOTARIZED: ${{ needs.sign-macos.outputs.notarized }}
+          MACOS_SIGNING_STATUS: ${{ needs.sign-macos.outputs.signing_status }}
+        run: |
+          set -euo pipefail
+          version="${PACKAGE_TAG#v}"
+          # AppUpdater requires bare filenames. Hash only the validated downloads.
+          (cd dist && LC_ALL=C sha256sum Bettbox-* > sha256sums.txt)
+          cp source-archive/source.tgz "dist/Bettbox-${version}-patched-source.tar.gz"
+
+          patch_json="$(for patch in patches/*.patch; do
+            jq -n --arg file "$(basename "$patch")" --arg sha256 "$(sha256sum "$patch" | awk '{print $1}')" '{file: $file, sha256: $sha256}'
+          done | jq -s .)"
+
+          matrix_json='[
+            {"platform":"android","arch":"arm64"},
+            {"platform":"android","arch":"amd64"},
+            {"platform":"android","arch":"arm"},
+            {"platform":"android","arch":"universal"},
+            {"platform":"windows","arch":"amd64"},
+            {"platform":"windows","arch":"arm64"},
+            {"platform":"windows","arch":"amd64","compatible":true},
+            {"platform":"macos","arch":"arm64"},
+            {"platform":"macos","arch":"amd64"},
+            {"platform":"linux","arch":"amd64"},
+            {"platform":"linux","arch":"arm64"},
+            {"platform":"linux","arch":"amd64","compatible":true}
+          ]'
+
+          jq -n \
+            --arg generated_at "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+            --arg upstream_tag "$RELEASE_TAG" \
+            --arg upstream_sha "$UPSTREAM_SHA" \
+            --arg patched_sha "$PATCHED_SHA" \
+            --arg builder_repo "$GITHUB_REPOSITORY" \
+            --arg builder_sha "$GITHUB_SHA" \
+            --arg android_mode "$ANDROID_SIGNING_MODE" \
+            --arg android_cert_sha256 "$ANDROID_CERT_SHA256" \
+            --arg macos_status "$MACOS_SIGNING_STATUS" \
+            --argjson patches "$patch_json" \
+            --argjson matrix "$(jq -c '[.[] | . + {standard:false}, . + {standard:true}]' <<< "$matrix_json")" \
+            '{
+              generated_at: $generated_at,
+              upstream: {repository: "appshubcc/Bettbox", tag: $upstream_tag, commit: $upstream_sha},
+              builder: {repository: $builder_repo, commit: $builder_sha, patched_source_commit: $patched_sha},
+              features: {
+                patches: $patches,
+                series: [
+                  "mihomo PR #2627 persistent-pin + timeout-node selection guard",
+                  "EasyTier / ZeroTier / Tailscale / SOCKS first-class node templates, reference guide, and validation",
+                  "Unmanaged profile node injection into url-test, fallback, and load-balance groups (Issue #690)"
+                ]
+              },
+              signing: {
+                android: {mode: $android_mode, certificate_sha256: $android_cert_sha256},
+                macos: $macos_status,
+                windows: "unsigned",
+                linux: "not applicable"
+              },
+              build_matrix: $matrix
+            }' > dist/SOURCE_PROVENANCE.json
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import textwrap
+
+          tag = os.environ["RELEASE_TAG"]
+          android_sha = os.environ["ANDROID_CERT_SHA256"]
+          macos_notarized = os.environ.get("MACOS_NOTARIZED") == "true"
+
+          if macos_notarized:
+              macos_line = (
+                  "- **macOS**: four DMGs for Apple Silicon and Intel (macOS 12+) across both editions, "
+                  "Developer ID signed, Apple-notarized and stapled."
+              )
+              macos_note = ""
+          else:
+              macos_line = (
+                  "- **macOS**: four **unsigned (ad-hoc signed, not Apple-notarized)** DMGs for Apple Silicon "
+                  "and Intel (macOS 12+) across both editions."
+              )
+              macos_note = (
+                  "\n> **macOS Gatekeeper note**: Because Apple Developer ID / notarization secrets are not configured "
+                  "for this build, macOS may quarantine a browser-downloaded DMG on first install. After dragging "
+                  "`Bettbox.app` to `/Applications`, run `sudo xattr -cr /Applications/Bettbox.app` once if blocked.\n"
+              )
+
+          notes = textwrap.dedent(f"""\
+          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies three reviewed feature patches:
+
+          1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups.
+          2. **Mesh & SOCKS Node Templates**: First-class EasyTier, ZeroTier, Tailscale, and SOCKS node creation UI, editable localized templates, configuration reference guide, and validation.
+          3. **Auto-Group Node Injection (Issue #690)**: Bind unmanaged profile nodes directly or as landing nodes into `url-test`, `fallback`, and `load-balance` groups with cycle prevention.
+
+          The application's GitHub link, update check, and automatic asset download all point to `lovitus/Bettbox`.
+
+          ### Platform and signing status
+
+          The default (slim) edition uses filenames without an edition marker. To use EasyTier, Tailscale, ZeroTier, fake-tcp or gVisor, choose a file with the `standard` marker.
+
+          - **Android**: eight APKs covering `arm64-v8a`, `x86_64`, `armeabi-v7a` and `universal` for both editions, signed with this repository's persistent keystore (certificate SHA-256: `{android_sha}`).
+          - **Windows**: six **unsigned** installers (`amd64`, `arm64` and `amd64-compatible` in each edition) and two **unsigned** slim portable ZIPs (`amd64` and `amd64-compatible`).
+          {macos_line}
+          - **Linux**: fourteen packages across both editions (AppImage, DEB and RPM for `amd64` and `amd64-compatible`, plus DEB for `arm64`).
+
+          All 24 upstream matrix entries, Go/Flutter verification suites, Linux package capability checks, and signing jobs must succeed before publication. The in-app updater uses `sha256sums.txt` (34 binaries) to verify downloads; `SHA256SUMS` (37 files) additionally covers `sha256sums.txt`, the patched source archive, and `SOURCE_PROVENANCE.json`.
+
+          > **Android migration note**: Android packages use this repository's persistent signing identity. First-time migration from an upstream-signed APK requires uninstalling the upstream app once; subsequent updates from `lovitus/Bettbox` install in place.
+          """) + macos_note
+
+          Path("release.md").write_text(notes, encoding="utf-8")
+          PY
+
+          (cd dist && LC_ALL=C sha256sum ./* > SHA256SUMS)
+
+      - name: Verify updater and full release checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          [[ "$(wc -l < sha256sums.txt)" -eq 34 ]]
+          [[ "$(wc -l < SHA256SUMS)" -eq 37 ]]
+          sha256sum --check --strict sha256sums.txt
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Save the complete validated candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.validation_only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: validated-release-candidate
+          path: |
+            dist
+            release.md
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Create or update GitHub release
+        if: github.ref == 'refs/heads/main' && !inputs.validation_only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: python3 scripts/upstream_releases.py publish
+
+      - name: Close an earlier automation failure issue
+        if: success() && github.ref == 'refs/heads/main' && !inputs.validation_only
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pending="$(python3 scripts/upstream_releases.py pending)"
+          [[ "$pending" == '[]' ]] || exit 0
+          has_issues="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues' 2>/dev/null || echo false)"
+          if [[ "$has_issues" != 'true' ]]; then
+            echo "::warning::GitHub Issues are disabled on $GITHUB_REPOSITORY; skipping failure issue auto-close."
+            exit 0
+          fi
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json number,title --jq '.[] | select(.title == "[automation] Bettbox build failed") | .number' | head -n 1)"
+          if [[ -n "$issue" ]]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "Recovered in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          fi
+
+  report-failure:
+    name: Report automation failure
+    needs: [prepare, build, sign-android, sign-macos, release]
+    if: >-
+      ${{
+        always() && github.ref == 'refs/heads/main' && !inputs.validation_only &&
+        (
+          needs.prepare.result == 'failure' ||
+          (
+            needs.prepare.outputs.should_build == 'true' &&
+            (
+              needs.build.result != 'success' ||
+              needs.sign-android.result != 'success' ||
+              needs.sign-macos.result != 'success' ||
+              needs.release.result != 'success'
+            )
+          )
+        )
+      }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create or update one failure issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          ANDROID_SIGN_RESULT: ${{ needs.sign-android.result }}
+          MACOS_SIGN_RESULT: ${{ needs.sign-macos.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title='[automation] Bettbox build failed'
+          body="$(cat <<EOF
+          The automated full-matrix build did not complete.
+
+          - Upstream tag: ${UPSTREAM_TAG:-unresolved}
+          - Prepare: ${PREPARE_RESULT}
+          - Build matrix: ${BUILD_RESULT}
+          - Android signing: ${ANDROID_SIGN_RESULT}
+          - macOS signing/packaging: ${MACOS_SIGN_RESULT}
+          - Release: ${RELEASE_RESULT}
+          - Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          The daily check retries missing releases. For a manual retry, set upstream_tag to the affected published tag.
+          EOF
+          )"
+          has_issues="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues' 2>/dev/null || echo false)"
+          if [[ "$has_issues" != 'true' ]]; then
+            echo "::warning::GitHub Issues are disabled on $GITHUB_REPOSITORY; enable Issues ('gh repo edit $GITHUB_REPOSITORY --enable-issues') for persistent failure tracking."
+            printf '### %s\n\n%s\n' "$title" "$body" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json number,title --jq '.[] | select(.title == "[automation] Bettbox build failed") | .number' | head -n 1)"
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

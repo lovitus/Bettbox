@@ -1,0 +1,55 @@
+name: Follow upstream releases
+
+on:
+  schedule:
+    # Staggered ~90m from lovitus/Bettbox-persistent-pin so macOS/ARM hosted jobs never contend.
+    - cron: '47 19 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/follow-upstream-releases.yml
+      - .github/workflows/sync-build-release.yml
+      - patches/**
+      - scripts/**
+      - tests/**
+
+concurrency: bettbox-follow-upstream-releases-${{ github.ref }}
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.pending.outputs.tags }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Test builder scripts and release contracts
+        if: github.event_name == 'pull_request'
+        run: |
+          bash -n scripts/*.sh
+          python3 -m unittest discover -s tests -v
+      - id: pending
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags="$(python3 scripts/upstream_releases.py pending)"
+          echo "tags=$tags" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.tags != '[]' && needs.discover.outputs.tags != ''
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        tag: ${{ fromJSON(needs.discover.outputs.tags) }}
+    name: ${{ matrix.tag }}
+    permissions:
+      contents: write
+      issues: write
+    uses: ./.github/workflows/sync-build-release.yml
+    with:
+      upstream_tag: ${{ matrix.tag }}
+    secrets: inherit

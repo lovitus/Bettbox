@@ -1,0 +1,1150 @@
+From 4441fcb9af97d44959bb9fc1f193f6cb84e9f90f Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:10:21 +0800
+Subject: [PATCH] feat(nodes): support url-test, fallback, and load-balance
+ group injection
+
+Allow unmanaged profile node bindings to target url-test, fallback, and
+load-balance proxy groups in addition to select groups (appshubcc/Bettbox#690),
+with group-type disambiguation badges and end-to-end transitive front-proxy
+cycle, provider dialer, include-all filter, and provider-collision guards.
+---
+ core/nodes.go                                 |  27 +-
+ core/nodes_groups.go                          | 121 ++++++++
+ core/nodes_groups_test.go                     | 233 +++++++++++++++
+ lib/views/profiles/edit_node.dart             | 153 ++++++++--
+ lib/views/profiles/node_group_binding.dart    | 126 ++++++++
+ .../views/profiles/edit_node_groups_test.dart | 273 ++++++++++++++++++
+ 6 files changed, 904 insertions(+), 29 deletions(-)
+ create mode 100644 core/nodes_groups.go
+ create mode 100644 core/nodes_groups_test.go
+ create mode 100644 lib/views/profiles/node_group_binding.dart
+ create mode 100644 test/views/profiles/edit_node_groups_test.dart
+
+diff --git a/core/nodes.go b/core/nodes.go
+index baab80c0..6948ad15 100644
+--- a/core/nodes.go
++++ b/core/nodes.go
+@@ -296,6 +296,8 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+ 	for _, name := range names {
+ 		isNode[name] = true
+ 	}
++	providerDialers := extractProviderDialers(raw.ProxyProvider)
++	excluded := map[string]map[string]bool{}
+ 	for index, node := range nodes {
+ 		name := names[index]
+ 		if name == "" {
+@@ -323,7 +325,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+ 		}
+ 		var blocked map[string]bool
+ 		if dialer != "" {
+-			blocked = dialerReach(dialer, groups, dialers)
++			blocked = dialerReachWithProviders(dialer, groups, dialers, raw.ProxyProvider, providerDialers, excluded)
+ 			if blocked[name] {
+ 				dialer = ""
+ 				blocked = nil
+@@ -334,9 +336,11 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+ 			dialers[name] = dialer
+ 		}
+ 		targets := map[string]bool{}
++		explicitTargets := map[string]bool{}
+ 		for _, target := range node.Groups {
+ 			if _, ok := groups[target]; ok && !blocked[target] {
+ 				targets[target] = true
++				explicitTargets[target] = true
+ 			}
+ 		}
+ 		if node.Beside != "" {
+@@ -369,7 +373,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+ 				}
+ 			}
+ 		}
+-		exclude := "^" + regexp.QuoteMeta(name) + "$"
++		exactPattern := "^" + regexp.QuoteMeta(name) + "$"
+ 		for _, group := range raw.ProxyGroup {
+ 			current, ok := groupName(group)
+ 			if !ok {
+@@ -378,17 +382,32 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+ 			includeAll := includesAllProxies(group)
+ 			switch {
+ 			case targets[current] && !includeAll:
++				if !canInsertExplicitProxy(raw, current, group) {
++					continue
++				}
+ 				members, _ := group["proxies"].([]any)
+ 				index := len(members)
+ 				if isSelectGroup(group) {
+ 					index = leadingMembersEnd(members, groups, isNode)
+ 				}
+ 				group["proxies"] = slices.Insert(members, index, any(name))
+-			case targets[current] && isSelectGroup(group) && matchesGroupFilter(group, name):
++			case targets[current] && isSelectGroup(group) && (explicitTargets[current] || matchesGroupFilter(group, name)):
++				if !canInsertExplicitProxy(raw, current, group) {
++					if !matchesGroupFilter(group, name) {
++						combineGroupFilter(group, exactPattern)
++					}
++					continue
++				}
+ 				members, _ := group["proxies"].([]any)
+ 				group["proxies"] = slices.Insert(members, leadingMembersEnd(members, groups, isNode), any(name))
++			case targets[current] && includeAll && explicitTargets[current] && !matchesGroupFilter(group, name):
++				combineGroupFilter(group, exactPattern)
+ 			case !targets[current] && includeAll:
+-				combineExcludeFilter(group, exclude)
++				combineExcludeFilter(group, exactPattern)
++				if excluded[current] == nil {
++					excluded[current] = map[string]bool{}
++				}
++				excluded[current][name] = true
+ 			}
+ 		}
+ 		proxyNames[name] = true
+diff --git a/core/nodes_groups.go b/core/nodes_groups.go
+new file mode 100644
+index 00000000..9e29fbc5
+--- /dev/null
++++ b/core/nodes_groups.go
+@@ -0,0 +1,121 @@
++package main
++
++import (
++	"slices"
++
++	"github.com/metacubex/mihomo/config"
++)
++
++func groupUsedProviders(group map[string]any, allProviders map[string]map[string]any) []string {
++	includeAll, _ := group["include-all"].(bool)
++	includeProviders, _ := group["include-all-providers"].(bool)
++	if includeAll || includeProviders {
++		names := make([]string, 0, len(allProviders))
++		for name := range allProviders {
++			names = append(names, name)
++		}
++		return names
++	}
++	items, _ := group["use"].([]any)
++	names := make([]string, 0, len(items))
++	for _, item := range items {
++		if name, ok := item.(string); ok {
++			names = append(names, name)
++		}
++	}
++	return names
++}
++
++func extractProviderDialers(providers map[string]map[string]any) map[string][]string {
++	if len(providers) == 0 {
++		return nil
++	}
++	result := make(map[string][]string, len(providers))
++	for name, provider := range providers {
++		if provider == nil {
++			continue
++		}
++		var targets []string
++		add := func(value any) {
++			if target, ok := value.(string); ok && target != "" && !slices.Contains(targets, target) {
++				targets = append(targets, target)
++			}
++		}
++		add(provider["dialer-proxy"])
++		if override, ok := provider["override"].(map[string]any); ok {
++			add(override["dialer-proxy"])
++		}
++		if payload, ok := provider["payload"].([]any); ok {
++			for _, item := range payload {
++				if proxy, ok := item.(map[string]any); ok {
++					add(proxy["dialer-proxy"])
++				}
++			}
++		}
++		if len(targets) > 0 {
++			result[name] = targets
++		}
++	}
++	return result
++}
++
++func dialerReachWithProviders(
++	dialer string,
++	groups map[string]map[string]any,
++	dialers map[string]string,
++	providers map[string]map[string]any,
++	providerDialers map[string][]string,
++	excluded map[string]map[string]bool,
++) map[string]bool {
++	reached := map[string]bool{}
++	queue := []string{dialer}
++	visit := func(name string) {
++		if name != "" && !reached[name] {
++			reached[name] = true
++			queue = append(queue, name)
++		}
++	}
++	reached[dialer] = true
++	for len(queue) > 0 {
++		name := queue[0]
++		queue = queue[1:]
++		group, isGroup := groups[name]
++		if !isGroup {
++			visit(dialers[name])
++			continue
++		}
++		for _, member := range groupMembers(group) {
++			visit(member)
++		}
++		if includesAllProxies(group) {
++			groupExcluded := excluded[name]
++			for proxyName, target := range dialers {
++				if !groupExcluded[proxyName] {
++					visit(target)
++				}
++			}
++		}
++		for _, providerName := range groupUsedProviders(group, providers) {
++			for _, target := range providerDialers[providerName] {
++				visit(target)
++			}
++		}
++	}
++	return reached
++}
++
++func combineGroupFilter(target map[string]any, filter string) {
++	if existing, ok := target["filter"].(string); ok && existing != "" {
++		target["filter"] = existing + "`" + filter
++		return
++	}
++	target["filter"] = filter
++}
++
++func canInsertExplicitProxy(raw *config.RawConfig, groupName string, group map[string]any) bool {
++	if len(groupMembers(group)) > 0 {
++		return true
++	}
++	_, collides := raw.ProxyProvider[groupName]
++	return !collides
++}
+diff --git a/core/nodes_groups_test.go b/core/nodes_groups_test.go
+new file mode 100644
+index 00000000..1c8e34ad
+--- /dev/null
++++ b/core/nodes_groups_test.go
+@@ -0,0 +1,233 @@
++package main
++
++import (
++	"reflect"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/config"
++)
++
++func parsedGroupProxies(t *testing.T, cfg *config.Config, groupName string) []string {
++	t.Helper()
++	proxy, ok := cfg.Proxies[groupName]
++	if !ok {
++		t.Fatalf("parsed group %q not found", groupName)
++	}
++	group, ok := proxy.(*adapter.Proxy).ProxyAdapter.(outboundgroup.ProxyGroup)
++	if !ok {
++		t.Fatalf("proxy %q is not a ProxyGroup", groupName)
++	}
++	members := group.Proxies()
++	names := make([]string, len(members))
++	for i, member := range members {
++		names[i] = member.Name()
++	}
++	return names
++}
++
++func TestPatchNodesComputedAndLoadBalanceGroups(t *testing.T) {
++	raw := parsePatchProfile(t, `
++proxies:
++  - {name: sub1, type: socks5, server: 192.0.2.1, port: 1080}
++proxy-groups:
++  - {name: 手动选择, type: select, proxies: [sub1]}
++  - {name: 自动测速, type: url-test, proxies: [sub1], url: https://www.gstatic.com/generate_204, interval: 300}
++  - {name: 故障转移, type: fallback, proxies: [sub1], url: https://www.gstatic.com/generate_204, interval: 300}
++  - {name: 负载均衡, type: load-balance, proxies: [sub1], url: https://www.gstatic.com/generate_204, interval: 300}
++rules:
++  - MATCH,故障转移
++`)
++	patchNodes(raw, []PatchNode{
++		{
++			Proxy:  nodeProxy("local-socks"),
++			Groups: []string{"手动选择", "自动测速", "故障转移", "负载均衡"},
++		},
++	})
++
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "手动选择")); !reflect.DeepEqual(got, []string{"local-socks", "sub1"}) {
++		t.Errorf("手动选择 = %v", got)
++	}
++	for _, name := range []string{"自动测速", "故障转移", "负载均衡"} {
++		if got := groupMembers(patchedGroup(t, raw.ProxyGroup, name)); !reflect.DeepEqual(got, []string{"sub1", "local-socks"}) {
++			t.Errorf("%s = %v, want [sub1 local-socks]", name, got)
++		}
++	}
++
++	cfg, err := config.ParseRawConfig(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"自动测速", "故障转移", "负载均衡"} {
++		if got := parsedGroupProxies(t, cfg, name); !reflect.DeepEqual(got, []string{"sub1", "local-socks"}) {
++			t.Errorf("parsed %s = %v, want [sub1 local-socks]", name, got)
++		}
++	}
++}
++
++func TestPatchNodesOverlayNodeInFallbackAndURLTestGroups(t *testing.T) {
++	raw := parsePatchProfile(t, `
++proxies:
++  - {name: sub1, type: socks5, server: 192.0.2.1, port: 1080}
++proxy-groups:
++  - {name: 自动测速, type: url-test, proxies: [sub1], url: https://www.gstatic.com/generate_204, interval: 300}
++  - {name: 故障转移, type: fallback, proxies: [sub1], url: https://www.gstatic.com/generate_204, interval: 300}
++rules:
++  - MATCH,故障转移
++`)
++	patchNodes(raw, []PatchNode{
++		{
++			ID: "mesh-1",
++			Proxy: map[string]any{
++				"name":         "mesh-et",
++				"type":         "easytier",
++				"hostname":     "node-a",
++				"network-name": "net1",
++				"state-dir":    "untrusted",
++				"udp":          true,
++			},
++			Dialer:  "sub1",
++			Groups:  []string{"自动测速", "故障转移"},
++			Landing: true,
++		},
++	})
++
++	injected := raw.Proxy[len(raw.Proxy)-1]
++	if injected["state-dir"] != "overlay/mesh-1" {
++		t.Fatalf("state-dir = %v, want overlay/mesh-1", injected["state-dir"])
++	}
++	if injected["dialer-proxy"] != "sub1" {
++		t.Fatalf("dialer-proxy = %v, want sub1", injected["dialer-proxy"])
++	}
++	for _, name := range []string{"自动测速", "故障转移"} {
++		if got := groupMembers(patchedGroup(t, raw.ProxyGroup, name)); !reflect.DeepEqual(got, []string{"sub1", "mesh-et"}) {
++			t.Errorf("%s = %v, want [sub1 mesh-et]", name, got)
++		}
++	}
++}
++
++func TestPatchNodesComputedGroupCyclePrevention(t *testing.T) {
++	raw := parsePatchProfile(t, `
++proxies:
++  - {name: hk1, type: socks5, server: 192.0.2.1, port: 1080}
++proxy-groups:
++  - {name: 顶层手动, type: select, proxies: [故障转移]}
++  - {name: 故障转移, type: fallback, proxies: [自动测速], url: https://www.gstatic.com/generate_204, interval: 300}
++  - {name: 自动测速, type: url-test, proxies: [hk1], url: https://www.gstatic.com/generate_204, interval: 300}
++  - {name: 独立负载, type: load-balance, proxies: [hk1], url: https://www.gstatic.com/generate_204, interval: 300}
++rules:
++  - MATCH,顶层手动
++`)
++	patchNodes(raw, []PatchNode{{
++		Proxy:   nodeProxy("land"),
++		Dialer:  "故障转移",
++		Groups:  []string{"顶层手动", "故障转移", "自动测速", "独立负载"},
++		Landing: true,
++	}})
++
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "故障转移")); !reflect.DeepEqual(got, []string{"自动测速"}) {
++		t.Errorf("direct front group 故障转移 must block land: %v", got)
++	}
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "自动测速")); !reflect.DeepEqual(got, []string{"hk1"}) {
++		t.Errorf("transitive dependency 自动测速 must block land: %v", got)
++	}
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "顶层手动")); !reflect.DeepEqual(got, []string{"故障转移", "land"}) {
++		t.Errorf("upstream diamond group 顶层手动 should allow land: %v", got)
++	}
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "独立负载")); !reflect.DeepEqual(got, []string{"hk1", "land"}) {
++		t.Errorf("independent group 独立负载 should allow land: %v", got)
++	}
++
++	if _, err := config.ParseRawConfig(raw); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestPatchNodesProviderDialerCycleAndSameNameCollision(t *testing.T) {
++	raw := parsePatchProfile(t, `
++proxies:
++  - {name: hk1, type: socks5, server: 192.0.2.1, port: 1080}
++proxy-providers:
++  chained_prov:
++    type: inline
++    payload:
++      - {name: p1, type: socks5, server: 192.0.2.2, port: 1080}
++    override:
++      dialer-proxy: 故障转移
++  same_name:
++    type: inline
++    payload:
++      - {name: p2, type: socks5, server: 192.0.2.3, port: 1080}
++proxy-groups:
++  - {name: 链式自动, type: url-test, use: [chained_prov]}
++  - {name: 故障转移, type: fallback, proxies: [hk1]}
++  - {name: same_name, type: fallback, use: [same_name]}
++rules:
++  - MATCH,链式自动
++`)
++	patchNodes(raw, []PatchNode{{
++		Proxy:   nodeProxy("land"),
++		Dialer:  "链式自动",
++		Groups:  []string{"故障转移", "same_name"},
++		Landing: true,
++	}})
++
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "故障转移")); !reflect.DeepEqual(got, []string{"hk1"}) {
++		t.Errorf("provider override dialer-proxy cycle must block 故障转移: %v", got)
++	}
++	if got := groupMembers(patchedGroup(t, raw.ProxyGroup, "same_name")); len(got) != 0 {
++		t.Errorf("group colliding with proxy-provider name must not inject explicit proxies: %v", got)
++	}
++
++	if _, err := config.ParseRawConfig(raw); err != nil {
++		t.Fatalf("ParseRawConfig must succeed without duplicate provider error: %v", err)
++	}
++}
++
++func TestPatchNodesIncludeAllFilterAndIndependentLandingNodes(t *testing.T) {
++	raw := parsePatchProfile(t, `
++proxies:
++  - {name: HK-01, type: socks5, server: 192.0.2.1, port: 1080}
++  - {name: US-01, type: socks5, server: 192.0.2.2, port: 1080}
++proxy-groups:
++  - {name: 香港故障转移, type: fallback, include-all: true, filter: "HK|香港"}
++  - {name: 香港手动, type: select, include-all: true, filter: "HK|香港"}
++  - {name: 全部自动, type: url-test, include-all: true}
++  - {name: 备用出口, type: fallback, proxies: [US-01]}
++rules:
++  - MATCH,香港故障转移
++`)
++	patchNodes(raw, []PatchNode{
++		{
++			Proxy:   nodeProxy("Land1"),
++			Dialer:  "备用出口",
++			Groups:  []string{"香港手动"},
++			Landing: true,
++		},
++		{
++			Proxy:   nodeProxy("Land2"),
++			Dialer:  "全部自动",
++			Groups:  []string{"备用出口", "香港故障转移"},
++			Landing: true,
++		},
++	})
++
++	cfg, err := config.ParseRawConfig(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if got := parsedGroupProxies(t, cfg, "香港手动"); !reflect.DeepEqual(got, []string{"Land1", "HK-01"}) {
++		t.Errorf("香港手动 = %v, want [Land1 HK-01]", got)
++	}
++	if got := parsedGroupProxies(t, cfg, "香港故障转移"); !reflect.DeepEqual(got, []string{"HK-01", "Land2"}) {
++		t.Errorf("香港故障转移 = %v, want [HK-01 Land2]", got)
++	}
++	if got := parsedGroupProxies(t, cfg, "备用出口"); !reflect.DeepEqual(got, []string{"US-01", "Land2"}) {
++		t.Errorf("备用出口 should not be falsely blocked by excluded Land1: %v", got)
++	}
++	if got := parsedGroupProxies(t, cfg, "全部自动"); !reflect.DeepEqual(got, []string{"HK-01", "US-01"}) {
++		t.Errorf("全部自动 must exclude both Land1 and Land2: %v", got)
++	}
++}
+diff --git a/lib/views/profiles/edit_node.dart b/lib/views/profiles/edit_node.dart
+index 928ea21b..3c48c4cd 100644
+--- a/lib/views/profiles/edit_node.dart
++++ b/lib/views/profiles/edit_node.dart
+@@ -12,6 +12,7 @@ import 'package:bett_box/widgets/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
++import 'node_group_binding.dart';
+ import 'nodes.dart';
+ import 'overlay_status.dart';
+ import 'scripts.dart';
+@@ -29,11 +30,13 @@ const _unpickableGroups = {'自动选择', managedAnchorGroup};
+ 
+ class _Pick extends StatelessWidget {
+   final String label;
++  final String? badge;
+   final bool selected;
+   final VoidCallback onTap;
+ 
+   const _Pick({
+     required this.label,
++    this.badge,
+     required this.selected,
+     required this.onTap,
+   });
+@@ -41,6 +44,12 @@ class _Pick extends StatelessWidget {
+   @override
+   Widget build(BuildContext context) {
+     final scheme = context.colorScheme;
++    final foreground = selected ? scheme.primary : scheme.onSurfaceVariant;
++    final badge = this.badge;
++    final labelWidget = EmojiText(
++      label,
++      style: context.textTheme.labelLarge?.copyWith(color: foreground),
++    );
+     return Material(
+       color: selected
+           ? scheme.primary.withValues(alpha: 0.14)
+@@ -51,12 +60,21 @@ class _Pick extends StatelessWidget {
+         onTap: onTap,
+         child: Padding(
+           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+-          child: EmojiText(
+-            label,
+-            style: context.textTheme.labelLarge?.copyWith(
+-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
+-            ),
+-          ),
++          child: badge == null
++              ? labelWidget
++              : Row(
++                  mainAxisSize: MainAxisSize.min,
++                  children: [
++                    Flexible(child: labelWidget),
++                    const SizedBox(width: 6),
++                    Text(
++                      badge,
++                      style: context.textTheme.labelSmall?.copyWith(
++                        color: foreground.withValues(alpha: 0.72),
++                      ),
++                    ),
++                  ],
++                ),
+         ),
+       ),
+     );
+@@ -67,6 +85,8 @@ class _BindingEditor extends StatelessWidget {
+   final NodeBinding binding;
+   final List<String> fronts;
+   final List<String> groups;
++  final Map<String, String> badges;
++  final Set<String> blockedGroups;
+   final String? tip;
+   final String? warning;
+   final bool landing;
+@@ -79,6 +99,8 @@ class _BindingEditor extends StatelessWidget {
+     required this.fronts,
+     required this.groups,
+     required this.onChanged,
++    this.badges = const {},
++    this.blockedGroups = const {},
+     this.tip,
+     this.warning,
+     this.landing = false,
+@@ -187,9 +209,10 @@ class _BindingEditor extends StatelessWidget {
+           runSpacing: 8,
+           children: [
+             for (final name in groups)
+-              if (name != front)
++              if (name != front && !blockedGroups.contains(name))
+                 _Pick(
+                   label: name,
++                  badge: badges[name],
+                   selected: selected.contains(name),
+                   onTap: () => _toggleGroup(name),
+                 ),
+@@ -352,6 +375,23 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+     final profile = ref.read(currentProfileProvider);
+     final nodes = ref.read(nodesProvider);
+     final notifier = ref.read(nodesProvider.notifier);
++    final sanitizedBinding = _binding != null &&
++            _role == NodeRole.landing &&
++            profile != null &&
++            !profile.isManaged
++        ? sanitizeLandingBinding(
++            _binding!,
++            frontBlockedGroupsOf(
++              front: _binding!.front,
++              groups: ref.read(groupsProvider),
++              libraryNodes: nodes,
++              currentNodeIds: {for (final item in _nodes) item.id},
++              currentNodeNames: {for (final item in _nodes) item.name},
++              profileId: profile.id,
++              managed: false,
++            ),
++          )
++        : _binding;
+     final added = <ProxyNode>[];
+     for (final node in _nodes) {
+       final saved = nodes.any((item) => item.id == node.id);
+@@ -361,7 +401,7 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+       );
+       final bindings = {...latest.bindings};
+       if (profile != null && !profile.isManaged) {
+-        if (_binding case final binding?) {
++        if (sanitizedBinding case final binding?) {
+           bindings[profile.id] = binding;
+         } else {
+           bindings.remove(profile.id);
+@@ -454,20 +494,34 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   };
+ 
+   Future<void> _handlePickFront() async {
++    final profile = ref.read(currentProfileProvider);
++    final allGroups = injectableGroupsOf(ref.read(groupsProvider));
++    final libraryNodes = ref.read(nodesProvider);
+     final front = await showFrontPicker(
+       selected: _binding?.front ?? '',
+-      groups: ref.read(currentGroupsStateProvider).value,
+-      excluded: {for (final node in _nodes) node.name},
++      groups: allGroups,
++      excluded: frontExcludedProxiesOf(
++        currentNodes: _nodes,
++        libraryNodes: libraryNodes,
++        profileId: profile?.id ?? '',
++        managed: profile?.isManaged ?? false,
++      ),
+     );
+     final binding = _binding;
+     if (front == null || binding == null || !mounted) return;
++    final blocked = frontBlockedGroupsOf(
++      front: front,
++      groups: allGroups,
++      libraryNodes: libraryNodes,
++      currentNodeIds: {for (final node in _nodes) node.id},
++      currentNodeNames: {for (final node in _nodes) node.name},
++      profileId: profile?.id ?? '',
++      managed: profile?.isManaged ?? false,
++    );
+     setState(() {
+-      _binding = binding.copyWith(
+-        front: front,
+-        groups: [
+-          for (final item in binding.groups)
+-            if (item != front) item,
+-        ],
++      _binding = sanitizeLandingBinding(
++        binding.copyWith(front: front),
++        {front, ...blocked},
+       );
+     });
+   }
+@@ -622,7 +676,27 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+             ),
+           ],
+           selected: _role,
+-          onSelected: (value) => setState(() => _role = value),
++          onSelected: (value) => setState(() {
++            _role = value;
++            final profile = ref.read(currentProfileProvider);
++            if (value == NodeRole.landing &&
++                _binding != null &&
++                profile != null &&
++                !profile.isManaged) {
++              _binding = sanitizeLandingBinding(
++                _binding!,
++                frontBlockedGroupsOf(
++                  front: _binding!.front,
++                  groups: ref.read(groupsProvider),
++                  libraryNodes: ref.read(nodesProvider),
++                  currentNodeIds: {for (final node in _nodes) node.id},
++                  currentNodeNames: {for (final node in _nodes) node.name},
++                  profileId: profile.id,
++                  managed: false,
++                ),
++              );
++            }
++          }),
+         ),
+         Padding(
+           padding: const EdgeInsets.fromLTRB(8, 10, 8, 0),
+@@ -671,6 +745,19 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   List<Widget> _buildProfile(Profile profile, List<Group> groups) {
+     final binding = _binding;
+     final landing = _role == NodeRole.landing;
++    final injectable = injectableGroupsOf(groups);
++    final libraryNodes = ref.watch(nodesProvider);
++    final blockedGroups = landing && binding != null
++        ? frontBlockedGroupsOf(
++            front: binding.front,
++            groups: injectable,
++            libraryNodes: libraryNodes,
++            currentNodeIds: {for (final node in _nodes) node.id},
++            currentNodeNames: {for (final node in _nodes) node.name},
++            profileId: profile.id,
++            managed: false,
++          )
++        : const <String>{};
+     return [
+       _buildSwitch(
+         title: appLocalizations.injectNode,
+@@ -683,7 +770,7 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+       if (binding != null) ...[
+         const SizedBox(height: 12),
+         _buildCard(
+-          groups.isEmpty
++          injectable.isEmpty && !landing
+               ? Text(
+                   appLocalizations.injectNodeEmpty,
+                   style: context.textTheme.bodySmall?.copyWith(
+@@ -697,14 +784,30 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+                       ? null
+                       : appLocalizations.frontUdpUnsupported,
+                   landing: landing,
+-                  groups: [
+-                    for (final group in groups)
+-                      if (group.type == GroupType.Selector &&
+-                          group.name != GroupName.GLOBAL.name)
+-                        group.name,
+-                  ],
++                  groups: [for (final group in injectable) group.name],
++                  badges: unmanagedGroupBadgesOf(injectable),
++                  blockedGroups: blockedGroups,
+                   onPickFront: _handlePickFront,
+-                  onChanged: (value) => setState(() => _binding = value),
++                  onChanged: (value) => setState(() {
++                    _binding = landing && value.front != binding.front
++                        ? sanitizeLandingBinding(
++                            value,
++                            frontBlockedGroupsOf(
++                              front: value.front,
++                              groups: injectable,
++                              libraryNodes: libraryNodes,
++                              currentNodeIds: {
++                                for (final node in _nodes) node.id,
++                              },
++                              currentNodeNames: {
++                                for (final node in _nodes) node.name,
++                              },
++                              profileId: profile.id,
++                              managed: false,
++                            ),
++                          )
++                        : value;
++                  }),
+                 ),
+         ),
+       ],
+diff --git a/lib/views/profiles/node_group_binding.dart b/lib/views/profiles/node_group_binding.dart
+new file mode 100644
+index 00000000..80791be5
+--- /dev/null
++++ b/lib/views/profiles/node_group_binding.dart
+@@ -0,0 +1,126 @@
++import 'package:bett_box/enum/enum.dart';
++import 'package:bett_box/models/models.dart';
++
++List<Group> injectableGroupsOf(List<Group> groups) => [
++  for (final group in groups)
++    if (group.name != GroupName.GLOBAL.name) group,
++];
++
++Map<String, String> unmanagedGroupBadgesOf(List<Group> groups) => {
++  for (final group in groups)
++    if (group.name != GroupName.GLOBAL.name &&
++        group.type != GroupType.Selector)
++      group.name: group.type.name,
++};
++
++Map<String, String> _activeNodeFronts({
++  required List<ProxyNode> libraryNodes,
++  required Set<String> currentNodeIds,
++  required String profileId,
++  required bool managed,
++}) {
++  final fronts = <String, String>{};
++  for (final item in libraryNodes) {
++    if (currentNodeIds.contains(item.id) ||
++        !item.isLanding ||
++        !item.activeOf(profileId, managed: managed)) {
++      continue;
++    }
++    final front = item.bindingOf(profileId, managed: managed)?.front;
++    if (front != null && front.isNotEmpty) {
++      fronts[item.name] = front;
++    }
++  }
++  return fronts;
++}
++
++Set<String> frontBlockedGroupsOf({
++  required String? front,
++  required List<Group> groups,
++  required List<ProxyNode> libraryNodes,
++  required Set<String> currentNodeIds,
++  required Set<String> currentNodeNames,
++  required String profileId,
++  required bool managed,
++}) {
++  if (front == null || front.isEmpty) return const {};
++  final byName = {
++    for (final group in groups)
++      if (group.name != GroupName.GLOBAL.name) group.name: group,
++  };
++  final dialers = _activeNodeFronts(
++    libraryNodes: libraryNodes,
++    currentNodeIds: currentNodeIds,
++    profileId: profileId,
++    managed: managed,
++  );
++  final reached = <String>{};
++  final queue = <String>[];
++  void visit(String? name) {
++    if (name == null ||
++        name.isEmpty ||
++        currentNodeNames.contains(name) ||
++        !reached.add(name)) {
++      return;
++    }
++    queue.add(name);
++  }
++
++  visit(front);
++  for (var i = 0; i < queue.length; i++) {
++    final current = queue[i];
++    final group = byName[current];
++    if (group == null) {
++      visit(dialers[current]);
++      continue;
++    }
++    for (final member in group.all) {
++      visit(member.name);
++    }
++  }
++  return {
++    for (final name in reached)
++      if (byName.containsKey(name)) name,
++  };
++}
++
++Set<String> frontExcludedProxiesOf({
++  required List<ProxyNode> currentNodes,
++  required List<ProxyNode> libraryNodes,
++  required String profileId,
++  required bool managed,
++}) {
++  final currentIds = {for (final node in currentNodes) node.id};
++  final excluded = {for (final node in currentNodes) node.name};
++  final dialers = _activeNodeFronts(
++    libraryNodes: libraryNodes,
++    currentNodeIds: currentIds,
++    profileId: profileId,
++    managed: managed,
++  );
++  var changed = true;
++  while (changed) {
++    changed = false;
++    for (final MapEntry(:key, :value) in dialers.entries) {
++      if (!excluded.contains(key) && excluded.contains(value)) {
++        excluded.add(key);
++        changed = true;
++      }
++    }
++  }
++  return excluded;
++}
++
++NodeBinding sanitizeLandingBinding(
++  NodeBinding binding,
++  Set<String> blockedGroups,
++) {
++  if (blockedGroups.isEmpty) return binding;
++  final filtered = [
++    for (final item in binding.groups)
++      if (!blockedGroups.contains(item)) item,
++  ];
++  return filtered.length == binding.groups.length
++      ? binding
++      : binding.copyWith(groups: filtered);
++}
+diff --git a/test/views/profiles/edit_node_groups_test.dart b/test/views/profiles/edit_node_groups_test.dart
+new file mode 100644
+index 00000000..760f96f8
+--- /dev/null
++++ b/test/views/profiles/edit_node_groups_test.dart
+@@ -0,0 +1,273 @@
++import 'package:bett_box/common/common.dart';
++import 'package:bett_box/enum/enum.dart';
++import 'package:bett_box/l10n/l10n.dart';
++import 'package:bett_box/models/models.dart';
++import 'package:bett_box/providers/providers.dart';
++import 'package:bett_box/state.dart';
++import 'package:bett_box/views/profiles/edit_node.dart';
++import 'package:bett_box/views/profiles/node_group_binding.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:material_ui/material_ui.dart';
++
++Group _group(
++  String name,
++  GroupType type, [
++  List<String> members = const [],
++]) => Group(
++  name: name,
++  type: type,
++  all: [for (final item in members) Proxy(name: item, type: 'Socks5')],
++);
++
++void main() {
++  final sampleGroups = [
++    _group('GLOBAL', GroupType.Selector, ['手动选择', '自动测速', '故障转移', '负载均衡']),
++    _group('手动选择', GroupType.Selector, ['故障转移', 'sub1']),
++    _group('自动测速', GroupType.URLTest, ['sub1']),
++    _group('故障转移', GroupType.Fallback, ['自动测速', 'sub1']),
++    _group('负载均衡', GroupType.LoadBalance, ['sub1']),
++  ];
++
++  setUp(() async {
++    await AppLocalizations.load(const Locale('en'));
++    globalState.config = Config(themeProps: defaultThemeProps);
++    globalState.appState = AppState(
++      brightness: Brightness.light,
++      version: 0,
++      viewSize: const Size(800, 900),
++      requests: FixedList(maxLength),
++      logs: FixedList(maxLogLength),
++      traffics: FixedList(30),
++      totalTraffic: Traffic(),
++      systemUiOverlayStyle: const SystemUiOverlayStyle(),
++    );
++  });
++
++  Future<(GlobalKey<EditNodeViewState>, ProviderContainer)> pumpEditNode(
++    WidgetTester tester, {
++    required ProxyNode node,
++    required ValueNotifier<bool> ready,
++  }) async {
++    final editKey = GlobalKey<EditNodeViewState>();
++    late ProviderContainer container;
++    late BuildContext navContext;
++
++    await tester.pumpWidget(
++      ProviderScope(
++        child: MaterialApp(
++          localizationsDelegates: const [AppLocalizations.delegate],
++          home: Builder(
++            builder: (context) {
++              container = ProviderScope.containerOf(context);
++              navContext = context;
++              return const Scaffold();
++            },
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    Navigator.of(navContext).push(
++      MaterialPageRoute<void>(
++        builder: (_) => Scaffold(
++          body: EditNodeView(key: editKey, node: node, ready: ready),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    return (editKey, container);
++  }
++
++  group('node_group_binding helpers', () {
++    test('injectableGroupsOf includes all 4 group types and excludes GLOBAL', () {
++      final result = injectableGroupsOf(sampleGroups);
++      expect(
++        result.map((group) => group.name),
++        ['手动选择', '自动测速', '故障转移', '负载均衡'],
++      );
++      expect(unmanagedGroupBadgesOf(sampleGroups), {
++        '自动测速': 'URLTest',
++        '故障转移': 'Fallback',
++        '负载均衡': 'LoadBalance',
++      });
++    });
++
++    test('frontBlockedGroupsOf blocks direct and transitive front dependencies', () {
++      final blocked = frontBlockedGroupsOf(
++        front: '手动选择',
++        groups: sampleGroups,
++        libraryNodes: const [],
++        currentNodeIds: const {'n1'},
++        currentNodeNames: const {'local-socks'},
++        profileId: 'p1',
++        managed: false,
++      );
++      expect(blocked, {'手动选择', '故障转移', '自动测速'});
++    });
++
++    test('frontBlockedGroupsOf traverses other active landing nodes and ignores self prior membership', () {
++      final groupsWithExistingSelf = [
++        _group('故障转移', GroupType.Fallback, ['local-socks', 'sub1']),
++        _group('其他组', GroupType.URLTest, ['sub1']),
++      ];
++      const otherLanding = ProxyNode(
++        id: 'n2',
++        proxy: {'name': 'relay-node', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {
++          'p1': NodeBinding(front: '故障转移'),
++        },
++      );
++
++      expect(
++        frontBlockedGroupsOf(
++          front: 'relay-node',
++          groups: groupsWithExistingSelf,
++          libraryNodes: const [otherLanding],
++          currentNodeIds: const {'n1'},
++          currentNodeNames: const {'local-socks'},
++          profileId: 'p1',
++          managed: false,
++        ),
++        {'故障转移'},
++      );
++
++      const reverseLanding = ProxyNode(
++        id: 'n3',
++        proxy: {'name': 'downstream-node', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {
++          'p1': NodeBinding(front: 'local-socks'),
++        },
++      );
++      const selfNode = ProxyNode(
++        id: 'n1',
++        proxy: {'name': 'local-socks', 'type': 'socks5'},
++      );
++      expect(
++        frontExcludedProxiesOf(
++          currentNodes: const [selfNode],
++          libraryNodes: const [selfNode, otherLanding, reverseLanding],
++          profileId: 'p1',
++          managed: false,
++        ),
++        {'local-socks', 'downstream-node'},
++      );
++    });
++  });
++
++  group('EditNodeView unmanaged group injection', () {
++    testWidgets('shows Selector, URLTest, Fallback, LoadBalance with badges and saves selection', (tester) async {
++      final profile = Profile.normal(label: 'Unmanaged').copyWith(
++        id: 'unmanaged-1',
++        managed: false,
++      );
++      const initialNode = ProxyNode(
++        id: 'node-1',
++        proxy: {
++          'name': 'local-socks',
++          'type': 'socks5',
++          'server': '127.0.0.1',
++          'port': 1080,
++        },
++        role: NodeRole.regular,
++        managedEnable: false,
++      );
++      globalState.config = Config(
++        themeProps: defaultThemeProps,
++        profiles: [profile],
++        currentProfileId: profile.id,
++        nodes: const [initialNode],
++      );
++      globalState.appState = globalState.appState.copyWith(groups: sampleGroups);
++
++      final ready = ValueNotifier<bool>(true);
++      addTearDown(ready.dispose);
++      final (editKey, container) = await pumpEditNode(
++        tester,
++        node: initialNode,
++        ready: ready,
++      );
++
++      await tester.tap(find.text(appLocalizations.injectNode));
++      await tester.pumpAndSettle();
++
++      expect(find.text('GLOBAL'), findsNothing);
++      expect(find.text('手动选择'), findsOneWidget);
++      expect(find.text('自动测速'), findsOneWidget);
++      expect(find.text('故障转移'), findsOneWidget);
++      expect(find.text('负载均衡'), findsOneWidget);
++      expect(find.text('URLTest'), findsOneWidget);
++      expect(find.text('Fallback'), findsOneWidget);
++      expect(find.text('LoadBalance'), findsOneWidget);
++
++      await tester.tap(find.text('故障转移'));
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('负载均衡'));
++      await tester.pumpAndSettle();
++
++      editKey.currentState!.handleSave();
++      await tester.pumpAndSettle();
++
++      final saved = container.read(nodesProvider).single;
++      expect(saved.bindings['unmanaged-1']?.groups, ['故障转移', '负载均衡']);
++      await tester.pumpWidget(const SizedBox.shrink());
++    });
++
++    testWidgets('landing node hides and strips transitive front-proxy cycle groups', (tester) async {
++      final profile = Profile.normal(label: 'Unmanaged').copyWith(
++        id: 'unmanaged-1',
++        managed: false,
++      );
++      const initialNode = ProxyNode(
++        id: 'node-1',
++        proxy: {
++          'name': 'local-socks',
++          'type': 'socks5',
++          'server': '127.0.0.1',
++          'port': 1080,
++        },
++        role: NodeRole.landing,
++        managedEnable: false,
++        bindings: {
++          'unmanaged-1': NodeBinding(
++            front: '手动选择',
++            groups: ['故障转移', '负载均衡'],
++          ),
++        },
++      );
++      globalState.config = Config(
++        themeProps: defaultThemeProps,
++        profiles: [profile],
++        currentProfileId: profile.id,
++        nodes: const [initialNode],
++      );
++      globalState.appState = globalState.appState.copyWith(groups: sampleGroups);
++
++      final ready = ValueNotifier<bool>(true);
++      addTearDown(ready.dispose);
++      final (editKey, container) = await pumpEditNode(
++        tester,
++        node: initialNode,
++        ready: ready,
++      );
++
++      // '手动选择' is shown once in Front Proxy, and blocked (along with '故障转移' and '自动测速') from Join Groups.
++      expect(find.text('手动选择'), findsOneWidget);
++      expect(find.text('故障转移'), findsNothing);
++      expect(find.text('自动测速'), findsNothing);
++      expect(find.text('负载均衡'), findsOneWidget);
++
++      editKey.currentState!.handleSave();
++      await tester.pumpAndSettle();
++
++      final saved = container.read(nodesProvider).single;
++      expect(saved.bindings['unmanaged-1']?.front, '手动选择');
++      expect(saved.bindings['unmanaged-1']?.groups, ['负载均衡']);
++      await tester.pumpWidget(const SizedBox.shrink());
++    });
++  });
++}
+-- 
+2.47.0.windows.2
+

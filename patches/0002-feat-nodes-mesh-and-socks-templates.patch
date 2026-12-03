@@ -1,0 +1,3536 @@
+From 7a33a8ffba87f4a5b3e69d9df0c44f3aaa23dfb8 Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:10:34 +0800
+Subject: [PATCH] feat(nodes): add mesh and socks5 templates, config reference,
+ and validation
+
+---
+ core/Clash.Meta/common/convert/converter.go  |   59 +-
+ core/Clash.Meta/common/convert/socks.go      |  220 ++++
+ core/Clash.Meta/common/convert/socks_test.go |  160 +++
+ core/nodes.go                                |   11 +-
+ core/proxy_share.go                          |   22 +-
+ core/socks_nodes.go                          |   89 ++
+ core/socks_nodes_test.go                     |  229 ++++
+ lib/pages/editor.dart                        |  331 +++--
+ lib/views/profiles/edit_node.dart            |   42 +-
+ lib/views/profiles/node_reference_view.dart  |  465 +++++++
+ lib/views/profiles/node_templates_data.dart  | 1182 ++++++++++++++++++
+ lib/views/profiles/nodes.dart                |  163 +--
+ test/views/profiles/node_templates_test.dart |  274 ++++
+ 13 files changed, 3030 insertions(+), 217 deletions(-)
+ create mode 100644 core/Clash.Meta/common/convert/socks.go
+ create mode 100644 core/Clash.Meta/common/convert/socks_test.go
+ create mode 100644 core/socks_nodes.go
+ create mode 100644 core/socks_nodes_test.go
+ create mode 100644 lib/views/profiles/node_reference_view.dart
+ create mode 100644 lib/views/profiles/node_templates_data.dart
+ create mode 100644 test/views/profiles/node_templates_test.dart
+
+diff --git a/core/Clash.Meta/common/convert/converter.go b/core/Clash.Meta/common/convert/converter.go
+index 3861c79..f3589ce 100644
+--- a/core/Clash.Meta/common/convert/converter.go
++++ b/core/Clash.Meta/common/convert/converter.go
+@@ -551,7 +551,23 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 
+ 			proxies = append(proxies, ssr)
+ 
+-		case "socks", "socks5", "socks5h", "http", "https":
++		case "tg":
++			if socks, ok := parseTelegramSocksLink(line, names); ok && socks != nil {
++				proxies = append(proxies, socks)
++			}
++
++		case "socks", "socks5", "socks5h", "socks5s", "socks5+tls":
++			if socks, ok := parseSocksShareLink(scheme, body, line, names); ok {
++				proxies = append(proxies, socks)
++			}
++
++		case "http", "https":
++			if socks, isTG := parseTelegramSocksLink(line, names); isTG {
++				if socks != nil {
++					proxies = append(proxies, socks)
++				}
++				continue
++			}
+ 			link, err := url.Parse(line)
+ 			if err != nil {
+ 				continue
+@@ -569,39 +585,20 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 				remarks = fmt.Sprintf("%s:%s", server, portStr)
+ 			}
+ 			name := uniqueName(names, remarks)
+-			encodeStr := link.User.String()
+-			var username, password string
+-			if encodeStr != "" {
+-				decodeStr := string(DecodeBase64([]byte(encodeStr)))
+-				splitStr := strings.Split(decodeStr, ":")
+-
+-				// todo: should use url.QueryUnescape ?
+-				username = splitStr[0]
+-				if len(splitStr) == 2 {
+-					password = splitStr[1]
+-				}
+-			}
+-			socks := make(map[string]any, 10)
+-			socks["name"] = name
+-			socks["type"] = func() string {
+-				switch scheme {
+-				case "socks", "socks5", "socks5h":
+-					return "socks5"
+-				case "http", "https":
+-					return "http"
+-				}
+-				return scheme
+-			}()
+-			socks["server"] = server
+-			socks["port"] = portStr
+-			socks["username"] = username
+-			socks["password"] = password
+-			socks["skip-cert-verify"] = true
++			username, password := decodeShareUserInfo(link.User)
++			httpProxy := make(map[string]any, 10)
++			httpProxy["name"] = name
++			httpProxy["type"] = "http"
++			httpProxy["server"] = server
++			httpProxy["port"] = portStr
++			httpProxy["username"] = username
++			httpProxy["password"] = password
++			httpProxy["skip-cert-verify"] = true
+ 			if scheme == "https" {
+-				socks["tls"] = true
++				httpProxy["tls"] = true
+ 			}
+ 
+-			proxies = append(proxies, socks)
++			proxies = append(proxies, httpProxy)
+ 
+ 		case "anytls":
+ 			// https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
+diff --git a/core/Clash.Meta/common/convert/socks.go b/core/Clash.Meta/common/convert/socks.go
+new file mode 100644
+index 0000000..a3e62ff
+--- /dev/null
++++ b/core/Clash.Meta/common/convert/socks.go
+@@ -0,0 +1,220 @@
++package convert
++
++import (
++	"fmt"
++	"net/url"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++)
++
++func isTelegramHost(host string) bool {
++	switch strings.ToLower(host) {
++	case "t.me", "telegram.me", "telegram.dog":
++		return true
++	default:
++		return false
++	}
++}
++
++func validPortString(portStr string) bool {
++	port, err := strconv.Atoi(portStr)
++	return err == nil && port >= 1 && port <= 65535
++}
++
++func decodeShareUserInfo(user *url.Userinfo) (username, password string) {
++	if user == nil {
++		return "", ""
++	}
++	if pass, hasPass := user.Password(); hasPass {
++		return user.Username(), pass
++	}
++	rawUser := user.String()
++	if rawUser == "" {
++		return "", ""
++	}
++	if decoded, err := TryDecodeBase64(rawUser); err == nil && utf8.Valid(decoded) {
++		if u, p, hasColon := strings.Cut(string(decoded), ":"); hasColon {
++			return u, p
++		}
++	}
++	return user.Username(), ""
++}
++
++func parseTelegramSocksLink(line string, names map[string]int) (map[string]any, bool) {
++	link, err := url.Parse(line)
++	if err != nil {
++		return nil, false
++	}
++	switch strings.ToLower(link.Scheme) {
++	case "tg":
++		if !strings.EqualFold(link.Host, "socks") && !strings.EqualFold(strings.Trim(link.Path, "/"), "socks") {
++			return nil, false
++		}
++	case "http", "https":
++		if !isTelegramHost(link.Hostname()) || !strings.EqualFold(strings.Trim(link.Path, "/"), "socks") {
++			return nil, false
++		}
++	default:
++		return nil, false
++	}
++
++	query := link.Query()
++	server := strings.TrimSpace(query.Get("server"))
++	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
++		server = server[1 : len(server)-1]
++	}
++	portStr := strings.TrimSpace(query.Get("port"))
++	if server == "" || !validPortString(portStr) {
++		return nil, true
++	}
++
++	remarks := link.Fragment
++	if remarks == "" {
++		remarks = query.Get("remarks")
++	}
++	if remarks == "" {
++		remarks = fmt.Sprintf("%s:%s", server, portStr)
++	}
++
++	udp := true
++	if rawUDP := query.Get("udp"); rawUDP != "" {
++		if parsed, err := strconv.ParseBool(rawUDP); err == nil {
++			udp = parsed
++		}
++	}
++
++	socks := map[string]any{
++		"name":   uniqueName(names, remarks),
++		"type":   "socks5",
++		"server": server,
++		"port":   portStr,
++		"udp":    udp,
++	}
++	if user := query.Get("user"); user != "" {
++		socks["username"] = user
++	}
++	if pass := query.Get("pass"); pass != "" {
++		socks["password"] = pass
++	}
++	return socks, true
++}
++
++func parseSocksShareURI(scheme, body, line string) (*url.URL, error) {
++	link, err := url.Parse(line)
++	if err == nil && link.Hostname() != "" && link.Port() != "" {
++		return link, nil
++	}
++	beforeFrag, frag, hasFrag := strings.Cut(body, "#")
++	authorityCandidate, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
++	authorityCandidate = strings.Trim(authorityCandidate, "/")
++	if authorityCandidate == "" || strings.Contains(authorityCandidate, "@") || strings.Contains(authorityCandidate, ":") {
++		if err != nil {
++			return nil, err
++		}
++		return link, nil
++	}
++	decoded, decErr := TryDecodeBase64(authorityCandidate)
++	if decErr != nil || !utf8.Valid(decoded) || !strings.Contains(string(decoded), ":") {
++		if err != nil {
++			return nil, err
++		}
++		return link, nil
++	}
++	decodedStr := strings.TrimSpace(string(decoded))
++	authority := decodedStr
++	if at := strings.LastIndexByte(decodedStr, '@'); at >= 0 {
++		rawCreds, hostPort := decodedStr[:at], decodedStr[at+1:]
++		if u, p, hasPass := strings.Cut(rawCreds, ":"); hasPass {
++			authority = url.UserPassword(u, p).String() + "@" + hostPort
++		} else {
++			authority = url.User(rawCreds).String() + "@" + hostPort
++		}
++	}
++	rebuilt := scheme + "://" + authority
++	if hasQuery {
++		rebuilt += "?" + rawQuery
++	}
++	if hasFrag {
++		rebuilt += "#" + frag
++	}
++	return url.Parse(rebuilt)
++}
++
++func firstNonEmptyQuery(query url.Values, keys ...string) string {
++	for _, key := range keys {
++		if val := strings.TrimSpace(query.Get(key)); val != "" {
++			return val
++		}
++	}
++	return ""
++}
++
++func parseSocksShareLink(scheme, body, line string, names map[string]int) (map[string]any, bool) {
++	link, err := parseSocksShareURI(scheme, body, line)
++	if err != nil || link == nil {
++		return nil, false
++	}
++	server := link.Hostname()
++	portStr := link.Port()
++	if server == "" || !validPortString(portStr) {
++		return nil, false
++	}
++
++	remarks := link.Fragment
++	if remarks == "" {
++		remarks = fmt.Sprintf("%s:%s", server, portStr)
++	}
++
++	query := link.Query()
++	username, password := decodeShareUserInfo(link.User)
++
++	udp := true
++	if rawUDP := query.Get("udp"); rawUDP != "" {
++		if parsed, err := strconv.ParseBool(rawUDP); err == nil {
++			udp = parsed
++		}
++	}
++
++	tlsEnabled := scheme == "socks5s" || scheme == "socks5+tls" || strings.EqualFold(query.Get("security"), "tls")
++	if rawTLS := query.Get("tls"); rawTLS != "" {
++		if parsed, err := strconv.ParseBool(rawTLS); err == nil {
++			tlsEnabled = parsed
++		}
++	}
++
++	socks := map[string]any{
++		"name":   uniqueName(names, remarks),
++		"type":   "socks5",
++		"server": server,
++		"port":   portStr,
++		"udp":    udp,
++	}
++	if username != "" {
++		socks["username"] = username
++	}
++	if password != "" {
++		socks["password"] = password
++	}
++	if tlsEnabled {
++		socks["tls"] = true
++		if rawInsecure := firstNonEmptyQuery(query, "insecure", "allowInsecure", "skip-cert-verify"); rawInsecure != "" {
++			if parsed, err := strconv.ParseBool(rawInsecure); err == nil {
++				socks["skip-cert-verify"] = parsed
++			}
++		}
++		if sni := firstNonEmptyQuery(query, "name-cert-verify", "sni", "peer"); sni != "" {
++			socks["name-cert-verify"] = sni
++		}
++		if fp := firstNonEmptyQuery(query, "fingerprint", "pcs", "pinSHA256", "fp"); fp != "" {
++			socks["fingerprint"] = fp
++		}
++	}
++	if ipVer := strings.ToLower(strings.TrimSpace(query.Get("ip-version"))); ipVer != "" {
++		switch ipVer {
++		case "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer":
++			socks["ip-version"] = ipVer
++		}
++	}
++	return socks, true
++}
+diff --git a/core/Clash.Meta/common/convert/socks_test.go b/core/Clash.Meta/common/convert/socks_test.go
+new file mode 100644
+index 0000000..caa1c2a
+--- /dev/null
++++ b/core/Clash.Meta/common/convert/socks_test.go
+@@ -0,0 +1,160 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	. "github.com/metacubex/mihomo/common/convert"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestConvertsV2Ray_SocksPlainAndURLEscaped(t *testing.T) {
++	lines := "socks5://alice:p%40ss%3Aword@1.2.3.4:1080#Home%20SOCKS\n" +
++		"socks5h://[2001:db8::1]:1081#IPv6\n" +
++		"socks://192.0.2.5:1082\n"
++
++	proxies, err := ConvertsV2Ray([]byte(lines))
++	require.NoError(t, err)
++	require.Len(t, proxies, 3)
++
++	assert.Equal(t, map[string]any{
++		"name":     "Home SOCKS",
++		"type":     "socks5",
++		"server":   "1.2.3.4",
++		"port":     "1080",
++		"username": "alice",
++		"password": "p@ss:word",
++		"udp":      true,
++	}, proxies[0])
++
++	assert.Equal(t, map[string]any{
++		"name":   "IPv6",
++		"type":   "socks5",
++		"server": "2001:db8::1",
++		"port":   "1081",
++		"udp":    true,
++	}, proxies[1])
++
++	assert.Equal(t, map[string]any{
++		"name":   "192.0.2.5:1082",
++		"type":   "socks5",
++		"server": "192.0.2.5",
++		"port":   "1082",
++		"udp":    true,
++	}, proxies[2])
++
++	for _, p := range proxies {
++		_, err := adapter.ParseProxy(p)
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_SocksFourCharUsernameNotCorrupted(t *testing.T) {
++	proxies, err := ConvertsV2Ray([]byte("socks5://abcd@1.2.3.4:1080#PlainUser"))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	assert.Equal(t, "abcd", proxies[0]["username"])
++	assert.NotContains(t, proxies[0], "password")
++
++	_, err = adapter.ParseProxy(proxies[0])
++	assert.NoError(t, err)
++}
++
++func TestConvertsV2Ray_SocksBase64UserinfoWithColonsAndSlash(t *testing.T) {
++	creds := "user:p@ss:word:???"
++	for _, encoded := range []string{
++		base64.RawURLEncoding.EncodeToString([]byte(creds)),
++		base64.URLEncoding.EncodeToString([]byte(creds)),
++	} {
++		uri := "socks5://" + encoded + "@1.2.3.4:1080#Encoded"
++		proxies, err := ConvertsV2Ray([]byte(uri))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "user", proxies[0]["username"])
++		assert.Equal(t, "p@ss:word:???", proxies[0]["password"])
++		_, err = adapter.ParseProxy(proxies[0])
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_SocksWholeBodyBase64(t *testing.T) {
++	raw := "alice:sec?ret#1:2@203.0.113.9:1080"
++	uri := "socks://" + base64.StdEncoding.EncodeToString([]byte(raw)) + "#Shadowrocket"
++	proxies, err := ConvertsV2Ray([]byte(uri))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	assert.Equal(t, "Shadowrocket", proxies[0]["name"])
++	assert.Equal(t, "socks5", proxies[0]["type"])
++	assert.Equal(t, "203.0.113.9", proxies[0]["server"])
++	assert.Equal(t, "1080", proxies[0]["port"])
++	assert.Equal(t, "alice", proxies[0]["username"])
++	assert.Equal(t, "sec?ret#1:2", proxies[0]["password"])
++
++	_, err = adapter.ParseProxy(proxies[0])
++	assert.NoError(t, err)
++}
++
++func TestConvertsV2Ray_SocksTLSAndQueryParams(t *testing.T) {
++	fp := "65b3acd7db555768304a16abb6f4366c1a0c0bb5cec81429617f0150d7d66726"
++	for _, scheme := range []string{"socks5s", "socks5+tls"} {
++		uri := scheme + "://user:pass@s.example.com:443?insecure=1&sni=cert.example.com&pcs=" + fp + "&udp=0&ip-version=ipv4#TLSNode"
++		proxies, err := ConvertsV2Ray([]byte(uri))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, map[string]any{
++			"name":             "TLSNode",
++			"type":             "socks5",
++			"server":           "s.example.com",
++			"port":             "443",
++			"username":         "user",
++			"password":         "pass",
++			"tls":              true,
++			"skip-cert-verify": true,
++			"name-cert-verify": "cert.example.com",
++			"fingerprint":      fp,
++			"udp":              false,
++			"ip-version":       "ipv4",
++		}, proxies[0])
++
++		_, err = adapter.ParseProxy(proxies[0])
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_TelegramSocksAndHTTPSPreserved(t *testing.T) {
++	lines := "tg://socks?server=1.2.3.4&port=1080&user=u1&pass=p%3A1#TG1\n" +
++		"https://t.me/socks?server=5.6.7.8&port=1085&user=u2&pass=p2&udp=0\n" +
++		"https://telegram.me/socks?server=[2001:db8::2]&port=1086&remarks=TGv6\n" +
++		"https://proxy.example.com:8443#NormalHTTPS\n"
++
++	proxies, err := ConvertsV2Ray([]byte(lines))
++	require.NoError(t, err)
++	require.Len(t, proxies, 4)
++
++	assert.Equal(t, "TG1", proxies[0]["name"])
++	assert.Equal(t, "socks5", proxies[0]["type"])
++	assert.Equal(t, "1.2.3.4", proxies[0]["server"])
++	assert.Equal(t, "1080", proxies[0]["port"])
++	assert.Equal(t, "u1", proxies[0]["username"])
++	assert.Equal(t, "p:1", proxies[0]["password"])
++	assert.Equal(t, true, proxies[0]["udp"])
++
++	assert.Equal(t, "5.6.7.8:1085", proxies[1]["name"])
++	assert.Equal(t, "socks5", proxies[1]["type"])
++	assert.Equal(t, false, proxies[1]["udp"])
++
++	assert.Equal(t, "TGv6", proxies[2]["name"])
++	assert.Equal(t, "2001:db8::2", proxies[2]["server"])
++
++	assert.Equal(t, "NormalHTTPS", proxies[3]["name"])
++	assert.Equal(t, "http", proxies[3]["type"])
++	assert.Equal(t, true, proxies[3]["tls"])
++
++	for _, p := range proxies {
++		_, err := adapter.ParseProxy(p)
++		assert.NoError(t, err)
++	}
++}
+diff --git a/core/nodes.go b/core/nodes.go
+index baab80c..0d5ef5a 100644
+--- a/core/nodes.go
++++ b/core/nodes.go
+@@ -85,7 +85,11 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 		mappings = nodeMappings(decoded)
+ 	}
+ 	if len(mappings) == 0 {
+-		converted, err := convert.ConvertsV2Ray([]byte(text))
++		cleaned := stripURIInputComments(text)
++		if cleaned == "" {
++			return nil, 0, errors.New("no proxies found")
++		}
++		converted, err := convert.ConvertsV2Ray([]byte(cleaned))
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
+@@ -99,6 +103,7 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 			lastErr = errors.New("missing name")
+ 			continue
+ 		}
++		normalizeNodeMapping(mapping)
+ 		delete(mapping, "dialer-proxy")
+ 		if isOverlayProxy(mapping) {
+ 			if kind, _ := mapping["type"].(string); !outbound.OverlaySupported(kind) {
+@@ -113,6 +118,10 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 			valid = append(valid, mapping)
+ 			continue
+ 		}
++		if err := validateNodeMapping(mapping); err != nil {
++			lastErr = err
++			continue
++		}
+ 		proxy, err := adapter.ParseProxy(mapping)
+ 		if err != nil {
+ 			lastErr = err
+diff --git a/core/proxy_share.go b/core/proxy_share.go
+index 02ff03a..73b6351 100644
+--- a/core/proxy_share.go
++++ b/core/proxy_share.go
+@@ -627,7 +627,8 @@ func anytlsShareLink(m shareMapping) string {
+ 
+ func socksShareLink(m shareMapping) string {
+ 	scheme := "socks5"
+-	if m.str("type") == "http" {
++	isHTTP := strings.EqualFold(m.str("type"), "http")
++	if isHTTP {
+ 		scheme = "http"
+ 		if m.boolean("tls") {
+ 			scheme = "https"
+@@ -636,13 +637,26 @@ func socksShareLink(m shareMapping) string {
+ 	var user *url.Userinfo
+ 	username, password := m.str("username"), m.str("password")
+ 	if username != "" || password != "" {
+-		credential := base64.RawStdEncoding.EncodeToString([]byte(username + ":" + password))
++		raw := []byte(username + ":" + password)
++		credential := base64.RawStdEncoding.EncodeToString(raw)
+ 		if strings.Contains(credential, "/") {
+-			return ""
++			if isHTTP {
++				return ""
++			}
++			credential = base64.RawURLEncoding.EncodeToString(raw)
+ 		}
+ 		user = url.User(credential)
+ 	}
+-	return shareURL(scheme, user, m.hostPort(), url.Values{}, m.str("name"))
++	query := url.Values{}
++	if !isHTTP && m.boolean("tls") {
++		query.Set("tls", "1")
++		if m.boolean("skip-cert-verify") {
++			query.Set("insecure", "1")
++		}
++		setQuery(query, "sni", m.str("name-cert-verify"))
++		setQuery(query, "pcs", m.str("fingerprint"))
++	}
++	return shareURL(scheme, user, m.hostPort(), query, m.str("name"))
+ }
+ 
+ func mieruShareLink(m shareMapping) string {
+diff --git a/core/socks_nodes.go b/core/socks_nodes.go
+new file mode 100644
+index 0000000..1a395cf
+--- /dev/null
++++ b/core/socks_nodes.go
+@@ -0,0 +1,89 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"math"
++	"strconv"
++	"strings"
++)
++
++func stripURIInputComments(text string) string {
++	lines := strings.Split(text, "\n")
++	kept := make([]string, 0, len(lines))
++	for _, raw := range lines {
++		line := strings.TrimSpace(raw)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		kept = append(kept, line)
++	}
++	return strings.Join(kept, "\n")
++}
++
++func normalizeNodeMapping(mapping map[string]any) {
++	if rawType, ok := mapping["type"].(string); ok {
++		kind := strings.ToLower(strings.TrimSpace(rawType))
++		switch kind {
++		case "socks", "socks5h":
++			kind = "socks5"
++		}
++		mapping["type"] = kind
++	}
++	if rawServer, ok := mapping["server"].(string); ok {
++		server := strings.TrimSpace(rawServer)
++		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
++			server = server[1 : len(server)-1]
++		}
++		mapping["server"] = server
++	}
++}
++
++func parseNodePort(raw any) (int, bool) {
++	switch value := raw.(type) {
++	case int:
++		return value, true
++	case int64:
++		if value < math.MinInt || value > math.MaxInt {
++			return 0, false
++		}
++		return int(value), true
++	case uint64:
++		if value > math.MaxInt {
++			return 0, false
++		}
++		return int(value), true
++	case float64:
++		if math.Trunc(value) != value || value < 1 || value > 65535 {
++			return 0, false
++		}
++		return int(value), true
++	case json.Number:
++		parsed, err := strconv.Atoi(value.String())
++		return parsed, err == nil
++	case string:
++		parsed, err := strconv.Atoi(strings.TrimSpace(value))
++		return parsed, err == nil
++	default:
++		return 0, false
++	}
++}
++
++func validateNodeMapping(mapping map[string]any) error {
++	kind, _ := mapping["type"].(string)
++	if kind != "socks5" {
++		return nil
++	}
++	server, _ := mapping["server"].(string)
++	if server == "" {
++		return errors.New("socks5: server is required")
++	}
++	if strings.ContainsAny(server, " \t\r\n/") {
++		return errors.New("socks5: invalid server address")
++	}
++	port, ok := parseNodePort(mapping["port"])
++	if !ok || port < 1 || port > 65535 {
++		return errors.New("socks5: port must be between 1 and 65535")
++	}
++	return nil
++}
+diff --git a/core/socks_nodes_test.go b/core/socks_nodes_test.go
+new file mode 100644
+index 0000000..672799d
+--- /dev/null
++++ b/core/socks_nodes_test.go
+@@ -0,0 +1,229 @@
++package main
++
++import (
++	"encoding/base64"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter/outbound"
++)
++
++func TestParseNodes_SocksYAMLAndNormalization(t *testing.T) {
++	cases := []struct {
++		name       string
++		input      string
++		wantName   string
++		wantServer string
++		wantPort   any
++	}{
++		{
++			name: "block yaml with socks alias",
++			input: `
++name: Home SOCKS
++type: socks
++server: 203.0.113.10
++port: 1080
++username: alice
++password: "p@ss:word"
++udp: true
++dialer-proxy: should-strip
++`,
++			wantName:   "Home SOCKS",
++			wantServer: "203.0.113.10",
++			wantPort:   1080,
++		},
++		{
++			name:       "flow map uppercase SOCKS5 and bracketed IPv6",
++			input:      `{name: IPv6 SOCKS, type: SOCKS5, server: "[2001:db8::10]", port: "1081", udp: true}`,
++			wantName:   "IPv6 SOCKS",
++			wantServer: "2001:db8::10",
++			wantPort:   "1081",
++		},
++		{
++			name:       "socks5h alias in list",
++			input:      `- {name: RemoteDNS, type: socks5h, server: proxy.example.com, port: 1082}`,
++			wantName:   "RemoteDNS",
++			wantServer: "proxy.example.com",
++			wantPort:   1082,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			proxies, invalid, err := parseNodes(tc.input)
++			if err != nil {
++				t.Fatalf("parseNodes error: %v", err)
++			}
++			if invalid != 0 || len(proxies) != 1 {
++				t.Fatalf("got len=%d invalid=%d", len(proxies), invalid)
++			}
++			got := proxies[0]
++			if got["name"] != tc.wantName || got["type"] != "socks5" || got["server"] != tc.wantServer || got["port"] != tc.wantPort {
++				t.Fatalf("unexpected mapping: %v", got)
++			}
++			if _, hasDialer := got["dialer-proxy"]; hasDialer {
++				t.Fatalf("dialer-proxy was not stripped: %v", got)
++			}
++		})
++	}
++}
++
++func TestParseNodes_SocksValidationRejectsInvalid(t *testing.T) {
++	cases := []struct {
++		name    string
++		input   string
++		wantSub string
++	}{
++		{
++			name:    "starter template with empty server",
++			input:   "name: SOCKS5\ntype: socks5\nserver: \"\"\nport: 1080\nudp: true\n",
++			wantSub: "socks5: server is required",
++		},
++		{
++			name:    "uri pasted into server field",
++			input:   "name: Bad\ntype: socks5\nserver: socks5://1.2.3.4\nport: 1080\n",
++			wantSub: "socks5: invalid server address",
++		},
++		{
++			name:    "zero port",
++			input:   "name: ZeroPort\ntype: socks5\nserver: 1.2.3.4\nport: 0\n",
++			wantSub: "socks5: port must be between 1 and 65535",
++		},
++		{
++			name:    "out of range port",
++			input:   "name: HugePort\ntype: socks5\nserver: 1.2.3.4\nport: 70000\n",
++			wantSub: "socks5: port must be between 1 and 65535",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			_, _, err := parseNodes(tc.input)
++			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
++				t.Fatalf("got err=%v, want substring %q", err, tc.wantSub)
++			}
++		})
++	}
++}
++
++func TestParseNodes_CommentedURIAndTelegramAndBase64(t *testing.T) {
++	commentedURIs := `
++# Example format: socks5://user:pass@192.0.2.1:1080#Example
++socks5://alice:p%3A1@203.0.113.5:1080#DirectURI
++tg://socks?server=203.0.113.6&port=1081&user=bob&pass=sec%3A2#TelegramURI
++https://t.me/socks?server=203.0.113.7&port=1082&remarks=TMeURI
++`
++	proxies, invalid, err := parseNodes(commentedURIs)
++	if err != nil {
++		t.Fatalf("parseNodes failed: %v", err)
++	}
++	if invalid != 0 || len(proxies) != 3 {
++		t.Fatalf("got len=%d invalid=%d", len(proxies), invalid)
++	}
++	if proxies[0]["name"] != "DirectURI" || proxies[0]["password"] != "p:1" {
++		t.Fatalf("unexpected proxy[0]: %v", proxies[0])
++	}
++	if proxies[1]["name"] != "TelegramURI" || proxies[1]["username"] != "bob" || proxies[1]["password"] != "sec:2" {
++		t.Fatalf("unexpected proxy[1]: %v", proxies[1])
++	}
++	if proxies[2]["name"] != "TMeURI" || proxies[2]["server"] != "203.0.113.7" {
++		t.Fatalf("unexpected proxy[2]: %v", proxies[2])
++	}
++
++	encoded := base64.StdEncoding.EncodeToString([]byte("socks5://198.51.100.2:1080#B64Socks\n"))
++	b64Proxies, _, err := parseNodes("# Subscription blob\n" + encoded)
++	if err != nil || len(b64Proxies) != 1 || b64Proxies[0]["name"] != "B64Socks" {
++		t.Fatalf("commented base64 failed: %v %v", b64Proxies, err)
++	}
++
++	if _, _, err := parseNodes("# only comments\n   # another comment\n"); err == nil {
++		t.Fatal("comments-only input must fail")
++	}
++}
++
++func TestSocksShareLink_SlashCredentialsAndTLSRoundTrip(t *testing.T) {
++	slashCredMapping := map[string]any{
++		"name":     "SlashCreds",
++		"type":     "socks5",
++		"server":   "203.0.113.20",
++		"port":     1080,
++		"username": "u",
++		"password": "???", // base64("u:???") == "dTo/Pz8" (contains '/')
++	}
++	gotSlash := convertShareLink(t, slashCredMapping)
++	expectShareFields(t, gotSlash, map[string]any{
++		"name":     "SlashCreds",
++		"type":     "socks5",
++		"server":   "203.0.113.20",
++		"port":     "1080",
++		"username": "u",
++		"password": "???",
++	})
++
++	fp := "65b3acd7db555768304a16abb6f4366c1a0c0bb5cec81429617f0150d7d66726"
++	tlsMapping := map[string]any{
++		"name":             "TLS SOCKS",
++		"type":             "socks5",
++		"server":           "s.example.com",
++		"port":             443,
++		"username":         "user",
++		"password":         "p:a:s:s",
++		"tls":              true,
++		"skip-cert-verify": true,
++		"name-cert-verify": "verify.example.com",
++		"fingerprint":      fp,
++	}
++	gotTLS := convertShareLink(t, tlsMapping)
++	expectShareFields(t, gotTLS, map[string]any{
++		"name":             "TLS SOCKS",
++		"type":             "socks5",
++		"server":           "s.example.com",
++		"port":             "443",
++		"username":         "user",
++		"password":         "p:a:s:s",
++		"tls":              true,
++		"skip-cert-verify": true,
++		"name-cert-verify": "verify.example.com",
++		"fingerprint":      fp,
++	})
++}
++
++func TestParseNodes_OverlayStarterTemplatesHarmonized(t *testing.T) {
++	tailscaleStarter := "name: Tailscale\ntype: tailscale\nhostname: bettbox-test\nauth-key: \"\"\naccept-routes: true\nudp: true\nstate-dir: custom/ignored\n"
++	tsProxies, _, tsErr := parseNodes(tailscaleStarter)
++	if outbound.OverlaySupported("tailscale") {
++		if tsErr != nil || len(tsProxies) != 1 {
++			t.Fatalf("tailscale starter must succeed unmodified: %v", tsErr)
++		}
++		if _, hasStateDir := tsProxies[0]["state-dir"]; hasStateDir {
++			t.Fatalf("state-dir must be stripped: %v", tsProxies[0])
++		}
++	} else if !errors.Is(tsErr, errOverlayUnsupported) {
++		t.Fatalf("expected errOverlayUnsupported without with_gvisor, got %v", tsErr)
++	}
++
++	easytierBlank := "name: EasyTier\ntype: easytier\nhostname: bettbox-test\nnetwork-name: \"\"\nnetwork-secret: \"\"\ndhcp: true\npeers:\n  - tcp://public.easytier.top:11010\nudp: true\n"
++	if outbound.OverlaySupported("easytier") {
++		if _, _, err := parseNodes(easytierBlank); err == nil {
++			t.Fatal("blank easytier network-name must be rejected")
++		}
++		easytierFilled := strings.Replace(easytierBlank, `network-name: ""`, `network-name: "my-mesh"`, 1)
++		proxies, _, err := parseNodes(easytierFilled)
++		if err != nil || len(proxies) != 1 {
++			t.Fatalf("filled easytier starter failed: %v", err)
++		}
++	}
++
++	zerotierBlank := "name: ZeroTier\ntype: zerotier\nnetwork: \"\"\nudp: true\n"
++	if outbound.OverlaySupported("zerotier") {
++		if _, _, err := parseNodes(zerotierBlank); err == nil {
++			t.Fatal("blank zerotier network must be rejected")
++		}
++		zerotierFilled := strings.Replace(zerotierBlank, `network: ""`, `network: "0123456789abcdef"`, 1)
++		proxies, _, err := parseNodes(zerotierFilled)
++		if err != nil || len(proxies) != 1 {
++			t.Fatalf("filled zerotier starter failed: %v", err)
++		}
++	}
++}
+diff --git a/lib/pages/editor.dart b/lib/pages/editor.dart
+index d8fe6bb..a552a42 100644
+--- a/lib/pages/editor.dart
++++ b/lib/pages/editor.dart
+@@ -24,6 +24,17 @@ import 'package:re_highlight/styles/atom-one-light.dart';
+ 
+ typedef EditorWidgetBuilder = Widget Function();
+ 
++typedef EditorReferenceEditCallback = void Function(
++  String snippet, {
++  bool replaceAll,
++  String? topLevelKey,
++});
++
++typedef EditorReferenceBuilder = Widget Function(
++  BuildContext context,
++  EditorReferenceEditCallback onApplyEdit,
++);
++
+ const double _kMinEditorZoom = 0.7;
+ const double _kMaxEditorZoom = 1.5;
+ const double _kMaxLineNumberZoom = 1;
+@@ -71,6 +82,13 @@ class EditorPage extends ConsumerStatefulWidget {
+   final bool simple;
+   final bool allowSaveUnmodified;
+   final VoidCallback? onHelp;
++  final EditorReferenceBuilder? referenceBuilder;
++  final String? editTabLabel;
++  final String? referenceTabLabel;
++  final String? toggleReferenceTooltip;
++  final String Function(String key)? onFieldInsertedMessage;
++  final String Function(String key)? onFieldExistsMessage;
++  final String? onPresetAppliedMessage;
+   final Function(BuildContext context, String title, String content)? onSave;
+   final Future<bool> Function(BuildContext context)? onReset;
+   final Future<bool> Function(
+@@ -95,6 +113,13 @@ class EditorPage extends ConsumerStatefulWidget {
+     this.simple = false,
+     this.allowSaveUnmodified = false,
+     this.onHelp,
++    this.referenceBuilder,
++    this.editTabLabel,
++    this.referenceTabLabel,
++    this.toggleReferenceTooltip,
++    this.onFieldInsertedMessage,
++    this.onFieldExistsMessage,
++    this.onPresetAppliedMessage,
+     this.onSave,
+     this.onReset,
+     this.onPop,
+@@ -118,6 +143,8 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+   VoidCallback? _hideSelectionToolbar;
+   bool _lineWrap = false;
+   bool _isLoading = true;
++  bool _showSideReference = true;
++  int _mobileReferenceTab = 0;
+   Brightness? _brightness;
+   Map<String, TextStyle> _editorTheme = const {};
+   SyntaxHighlighter? _magnifierHighlighter;
+@@ -403,6 +430,57 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+     setState(() => _lineWrap = !_lineWrap);
+   }
+ 
++  void _handleReferenceEdit(
++    String snippet, {
++    bool replaceAll = false,
++    String? topLevelKey,
++  }) {
++    if (_isLoading || widget.readOnly || widget.simple) return;
++    final controller = _controller;
++    if (controller == null) return;
++    if (replaceAll) {
++      controller.replaceText(snippet);
++      controller.selection = const TextSelection.collapsed(offset: 0);
++      if (_mobileReferenceTab != 0) {
++        setState(() => _mobileReferenceTab = 0);
++      } else {
++        setState(() {});
++      }
++      if (widget.onPresetAppliedMessage case final message?) {
++        globalState.showNotifier(message);
++      }
++      return;
++    }
++    final current = controller.text;
++    if (topLevelKey != null && topLevelKey.isNotEmpty) {
++      final pattern = RegExp(
++        '^${RegExp.escape(topLevelKey)}\\s*:',
++        multiLine: true,
++      );
++      if (pattern.firstMatch(current) case final match?) {
++        controller.selection = TextSelection.collapsed(offset: match.start);
++        if (_mobileReferenceTab != 0) {
++          setState(() => _mobileReferenceTab = 0);
++        }
++        if (widget.onFieldExistsMessage case final format?) {
++          globalState.showNotifier(format(topLevelKey));
++        }
++        return;
++      }
++    }
++    final prefix = current.isEmpty
++        ? ''
++        : (current.endsWith('\n') ? current : '$current\n');
++    final normalized = snippet.endsWith('\n') ? snippet : '$snippet\n';
++    final offset = prefix.length;
++    controller.replaceText('$prefix$normalized');
++    controller.selection = TextSelection.collapsed(offset: offset);
++    if (topLevelKey != null && widget.onFieldInsertedMessage != null) {
++      globalState.showNotifier(widget.onFieldInsertedMessage!(topLevelKey));
++    }
++    setState(() {});
++  }
++
+   void _updateStyles(BuildContext context) {
+     _baseFontSize = context.textTheme.bodyMedium?.fontSize?.ap ?? 14;
+     final colorScheme = context.colorScheme;
+@@ -739,6 +817,90 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+         !readOnly &&
+         !_disableSyntaxHighlight &&
+         _languageMode() != langPlaintext;
++    final refBuilder = widget.referenceBuilder;
++    final wideReference =
++        refBuilder != null && MediaQuery.sizeOf(context).width >= 760;
++    final editorStack = Stack(
++      children: [
++        if (!_isLoading)
++          if ((_controller, _findController) case (
++            final controller?,
++            final findController?,
++          ))
++            CodeForge(
++              controller: controller,
++              findController: findController,
++              undoController: _undoController,
++              readOnly: readOnly,
++              lineWrap: _lineWrap,
++              tabSize: 2,
++              useSpaceAsTab: true,
++              language: _languageMode(),
++              editorTheme: _editorTheme,
++              selectionStyle: _selectionStyle,
++              textStyle: _textStyle,
++              lineNumberStyle: _lineNumberStyle,
++              innerPadding: const EdgeInsets.only(right: 16),
++              zoom: _zoom,
++              minZoom: _kMinEditorZoom,
++              maxZoom: _kMaxEditorZoom,
++              lineNumberMaxZoom: _kMaxLineNumberZoom,
++              onZoomEnd: _commitZoom,
++              onContextMenu: _showContextMenu,
++              suggestionPopupBuilder: (_, details) => CustomSingleChildLayout(
++                delegate: CaretPopupLayout(caretRect: details.caretRect),
++                child: EditorCompletionPopup(
++                  details: details,
++                  textStyle: _textStyle ?? const TextStyle(),
++                ),
++              ),
++              gutterDividerColor: (_editorTheme['root']?.color ?? Colors.grey)
++                  .withAlpha(50),
++              magnifierBuilder: (context, _, magnifierInfo) => EditorMagnifier(
++                controller: controller,
++                magnifierInfo: magnifierInfo,
++                lineSpan: _magnifierLineSpan,
++                textStyle: _textStyle ?? const TextStyle(),
++                backgroundColor:
++                    _editorTheme['root']?.backgroundColor ??
++                    context.colorScheme.surface,
++                borderColor: _editorTheme['root']?.color ?? Colors.grey,
++                caretColor: context.colorScheme.primary,
++                selectionColor:
++                    _selectionStyle?.selectionColor ??
++                    context.colorScheme.primary.withAlpha(77),
++              ),
++              scrollbarBuilder: (context, details, child) => RawScrollbar(
++                controller: details.controller,
++                thickness: 8,
++                minThumbLength: 48,
++                radius: const Radius.circular(4),
++                interactive: true,
++                thumbColor: context.colorScheme.onSurface.withAlpha(100),
++                child: _NoMouseDragScroll(child: child),
++              ),
++              finderBuilder: (context, controller) => FindPanel(
++                controller: controller,
++                readOnly: readOnly,
++                isMobileView: isMobileView,
++              ),
++            ),
++        if (_isLoading)
++          Positioned.fill(
++            child: Container(
++              color: context.colorScheme.surface.withAlpha(200),
++              child: Center(
++                child: SyncedLoading(
++                  size: 40,
++                  child: CircularProgressIndicator(
++                    color: context.colorScheme.primary,
++                  ),
++                ),
++              ),
++            ),
++          ),
++      ],
++    );
+     return CommonPopScope(
+       onPop: () async {
+         if (globalState.isAndroidTV &&
+@@ -874,6 +1036,21 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+                     tooltip: appLocalizations.download,
+                     icon: const AppIcon(Icons.arrow_downward),
+                   ),
++                if (wideReference)
++                  IconButton(
++                    onPressed: () => setState(
++                      () => _showSideReference = !_showSideReference,
++                    ),
++                    tooltip:
++                        widget.toggleReferenceTooltip ??
++                        appLocalizations.overlayHelp,
++                    icon: AppIcon(
++                      Icons.library_books_rounded,
++                      color: _showSideReference
++                          ? context.colorScheme.primary
++                          : null,
++                    ),
++                  ),
+                 if (widget.defaultContent != null && !readOnly)
+                   _wrapTitleController(() {
+                     final canReset = _canResetToDefault;
+@@ -910,96 +1087,80 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+                 ),
+               ]),
+             ),
+-            body: Stack(
+-              children: [
+-                if (!_isLoading)
+-                  if ((_controller, _findController) case (
+-                    final controller?,
+-                    final findController?,
+-                  ))
+-                    CodeForge(
+-                      controller: controller,
+-                      findController: findController,
+-                      undoController: _undoController,
+-                      readOnly: readOnly,
+-                      lineWrap: _lineWrap,
+-                      tabSize: 2,
+-                      useSpaceAsTab: true,
+-                      language: _languageMode(),
+-                      editorTheme: _editorTheme,
+-                      selectionStyle: _selectionStyle,
+-                      textStyle: _textStyle,
+-                      lineNumberStyle: _lineNumberStyle,
+-                      innerPadding: const EdgeInsets.only(right: 16),
+-                      zoom: _zoom,
+-                      minZoom: _kMinEditorZoom,
+-                      maxZoom: _kMaxEditorZoom,
+-                      lineNumberMaxZoom: _kMaxLineNumberZoom,
+-                      onZoomEnd: _commitZoom,
+-                      onContextMenu: _showContextMenu,
+-                      suggestionPopupBuilder: (_, details) =>
+-                          CustomSingleChildLayout(
+-                            delegate: CaretPopupLayout(
+-                              caretRect: details.caretRect,
+-                            ),
+-                            child: EditorCompletionPopup(
+-                              details: details,
+-                              textStyle: _textStyle ?? const TextStyle(),
++            body: refBuilder == null
++                ? editorStack
++                : LayoutBuilder(
++                    builder: (context, constraints) {
++                      final referencePane = refBuilder(
++                        context,
++                        _handleReferenceEdit,
++                      );
++                      if (constraints.maxWidth >= 760) {
++                        return Row(
++                          children: [
++                            Expanded(child: editorStack),
++                            if (_showSideReference) ...[
++                              VerticalDivider(
++                                width: 1,
++                                thickness: 1,
++                                color: context.colorScheme.outlineVariant
++                                    .withAlpha(110),
++                              ),
++                              SizedBox(
++                                width: math.min(
++                                  380,
++                                  constraints.maxWidth * 0.42,
++                                ),
++                                child: referencePane,
++                              ),
++                            ],
++                          ],
++                        );
++                      }
++                      return Column(
++                        children: [
++                          Padding(
++                            padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
++                            child: SegmentButtonGroup<int>(
++                              height: 36,
++                              selected: _mobileReferenceTab,
++                              options: [
++                                SegmentOption(
++                                  value: 0,
++                                  icon: const AppIcon(Icons.code, size: 16),
++                                  label:
++                                      widget.editTabLabel ??
++                                      appLocalizations.edit,
++                                ),
++                                SegmentOption(
++                                  value: 1,
++                                  icon: const AppIcon(
++                                    Icons.library_books_rounded,
++                                    size: 16,
++                                  ),
++                                  label:
++                                      widget.referenceTabLabel ??
++                                      appLocalizations.overlayHelp,
++                                ),
++                              ],
++                              onSelected: (value) {
++                                if (value == 1) {
++                                  FocusScope.of(context).unfocus();
++                                }
++                                setState(() => _mobileReferenceTab = value);
++                              },
+                             ),
+                           ),
+-                      gutterDividerColor:
+-                          (_editorTheme['root']?.color ?? Colors.grey)
+-                              .withAlpha(50),
+-                      magnifierBuilder: (context, _, magnifierInfo) =>
+-                          EditorMagnifier(
+-                            controller: controller,
+-                            magnifierInfo: magnifierInfo,
+-                            lineSpan: _magnifierLineSpan,
+-                            textStyle: _textStyle ?? const TextStyle(),
+-                            backgroundColor:
+-                                _editorTheme['root']?.backgroundColor ??
+-                                context.colorScheme.surface,
+-                            borderColor:
+-                                _editorTheme['root']?.color ?? Colors.grey,
+-                            caretColor: context.colorScheme.primary,
+-                            selectionColor:
+-                                _selectionStyle?.selectionColor ??
+-                                context.colorScheme.primary.withAlpha(77),
+-                          ),
+-                      scrollbarBuilder: (context, details, child) =>
+-                          RawScrollbar(
+-                            controller: details.controller,
+-                            thickness: 8,
+-                            minThumbLength: 48,
+-                            radius: const Radius.circular(4),
+-                            interactive: true,
+-                            thumbColor: context.colorScheme.onSurface.withAlpha(
+-                              100,
++                          Expanded(
++                            child: IndexedStack(
++                              index: _mobileReferenceTab,
++                              children: [editorStack, referencePane],
+                             ),
+-                            child: _NoMouseDragScroll(child: child),
+-                          ),
+-                      finderBuilder: (context, controller) => FindPanel(
+-                        controller: controller,
+-                        readOnly: readOnly,
+-                        isMobileView: isMobileView,
+-                      ),
+-                    ),
+-                if (_isLoading)
+-                  Positioned.fill(
+-                    child: Container(
+-                      color: context.colorScheme.surface.withAlpha(200),
+-                      child: Center(
+-                        child: SyncedLoading(
+-                          size: 40,
+-                          child: CircularProgressIndicator(
+-                            color: context.colorScheme.primary,
+                           ),
+-                        ),
+-                      ),
+-                    ),
++                        ],
++                      );
++                    },
+                   ),
+-              ],
+-            ),
+           ),
+         ),
+       ),
+diff --git a/lib/views/profiles/edit_node.dart b/lib/views/profiles/edit_node.dart
+index 928ea21..784aaa0 100644
+--- a/lib/views/profiles/edit_node.dart
++++ b/lib/views/profiles/edit_node.dart
+@@ -400,31 +400,27 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   }
+ 
+   void _handleEdit(ProxyNode current) {
+-    BaseNavigator.push(
++    final EditorPage page = buildNodeEditorPage(
+       context,
+-      EditorPage(
+-        title: current.name,
+-        content: nodeToYaml(current.proxy),
+-        onHelp: current.isOverlay
+-            ? () => showOverlayHelp(current.type.toLowerCase())
+-            : null,
+-        onSave: (editorContext, _, content) async {
+-          final node = await globalState.appController.safeRun(
+-            () => globalState.appController.updateNodeProxy(current, content),
+-            needLoading: true,
+-            silence: false,
+-            title: appLocalizations.edit,
+-          );
+-          if (node == null) return;
+-          if (mounted) {
+-            setState(() => _nodes = [node]);
+-            unawaited(_loadManaged());
+-          }
+-          if (editorContext.mounted) Navigator.of(editorContext).pop();
+-        },
+-      ),
+-      maintainState: false,
++      title: current.name,
++      content: nodeToYaml(current.proxy),
++      protocolType: current.type,
++      onSave: (editorContext, _, content) async {
++        final node = await globalState.appController.safeRun(
++          () => globalState.appController.updateNodeProxy(current, content),
++          needLoading: true,
++          silence: false,
++          title: appLocalizations.edit,
++        );
++        if (node == null) return;
++        if (mounted) {
++          setState(() => _nodes = [node]);
++          unawaited(_loadManaged());
++        }
++        if (editorContext.mounted) Navigator.of(editorContext).pop();
++      },
+     );
++    BaseNavigator.push(context, page, maintainState: false);
+   }
+ 
+   Future<void> _handleDelete(ProxyNode node) async {
+diff --git a/lib/views/profiles/node_reference_view.dart b/lib/views/profiles/node_reference_view.dart
+new file mode 100644
+index 0000000..8b9cb74
+--- /dev/null
++++ b/lib/views/profiles/node_reference_view.dart
+@@ -0,0 +1,465 @@
++import 'dart:io';
++
++import 'package:bett_box/common/common.dart';
++import 'package:bett_box/enum/enum.dart';
++import 'package:bett_box/state.dart';
++import 'package:bett_box/widgets/widgets.dart';
++import 'package:flutter/services.dart';
++import 'package:material_ui/material_ui.dart';
++
++import 'node_templates_data.dart';
++
++typedef NodeReferenceApplyCallback = void Function(
++  String snippet, {
++  bool replaceAll,
++  String? topLevelKey,
++});
++
++class NodeConfigReferenceView extends StatefulWidget {
++  final NodeProtocolSpec spec;
++  final NodeReferenceApplyCallback onApplyEdit;
++  final String? hostnameOverride;
++
++  const NodeConfigReferenceView({
++    super.key,
++    required this.spec,
++    required this.onApplyEdit,
++    this.hostnameOverride,
++  });
++
++  @override
++  State<NodeConfigReferenceView> createState() =>
++      _NodeConfigReferenceViewState();
++}
++
++class _NodeConfigReferenceViewState extends State<NodeConfigReferenceView> {
++  final _searchController = TextEditingController();
++  NodeReferenceCategory _category = NodeReferenceCategory.all;
++  String _query = '';
++
++  String get _hostname =>
++      widget.hostnameOverride ?? 'bettbox-${Platform.operatingSystem}';
++
++  @override
++  void dispose() {
++    _searchController.dispose();
++    super.dispose();
++  }
++
++  Future<void> _copy(String text) async {
++    await Clipboard.setData(ClipboardData(text: text));
++    globalState.showNotifier(appLocalizations.copySuccess);
++  }
++
++  bool _matchesPreset(NodePresetSpec preset, bool zh, String q) {
++    if (q.isEmpty) return true;
++    final content = preset.buildContent(hostname: _hostname, zh: zh);
++    return preset.title(zh).toLowerCase().contains(q) ||
++        preset.summary(zh).toLowerCase().contains(q) ||
++        content.toLowerCase().contains(q);
++  }
++
++  bool _matchesField(NodeFieldSpec field, bool zh, String q) {
++    if (_category != NodeReferenceCategory.all &&
++        _category != NodeReferenceCategory.presets &&
++        field.category != _category) {
++      return false;
++    }
++    if (q.isEmpty) return true;
++    return field.key.toLowerCase().contains(q) ||
++        field.typeHint.toLowerCase().contains(q) ||
++        field.description(zh).toLowerCase().contains(q) ||
++        (field.snippet?.toLowerCase().contains(q) ?? false);
++  }
++
++  Widget _buildBadge(
++    BuildContext context, {
++    required String label,
++    required Color background,
++    required Color foreground,
++  }) {
++    return Container(
++      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
++      decoration: BoxDecoration(
++        color: background,
++        borderRadius: BorderRadius.circular(6),
++      ),
++      child: Text(
++        label,
++        style: context.textTheme.labelSmall?.copyWith(
++          color: foreground,
++          fontWeight: FontWeight.w500,
++        ),
++      ),
++    );
++  }
++
++  Widget _buildWorkflowCard(
++    BuildContext context,
++    NodeReferenceTexts texts,
++    List<String> steps,
++  ) {
++    final scheme = context.colorScheme;
++    final textTheme = context.textTheme;
++    return CommonCard(
++      type: CommonCardType.filled,
++      child: Padding(
++        padding: const EdgeInsets.all(14),
++        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.start,
++          children: [
++            Row(
++              children: [
++                AppIcon(
++                  Icons.lightbulb_outline,
++                  size: 18,
++                  color: scheme.primary,
++                ),
++                const SizedBox(width: 8),
++                Text(
++                  texts.workflowTitle,
++                  style: textTheme.titleSmall?.copyWith(
++                    color: scheme.primary,
++                    fontWeight: FontWeight.w600,
++                  ),
++                ),
++              ],
++            ),
++            const SizedBox(height: 10),
++            for (final (index, step) in steps.indexed)
++              Padding(
++                padding: EdgeInsets.only(
++                  bottom: index == steps.length - 1 ? 0 : 8,
++                ),
++                child: Row(
++                  crossAxisAlignment: CrossAxisAlignment.start,
++                  children: [
++                    CircleAvatar(
++                      radius: 9,
++                      backgroundColor: scheme.primaryContainer,
++                      child: Text(
++                        '${index + 1}',
++                        style: textTheme.labelSmall?.copyWith(
++                          color: scheme.onPrimaryContainer,
++                          fontSize: 11,
++                        ),
++                      ),
++                    ),
++                    const SizedBox(width: 8),
++                    Expanded(
++                      child: Text(
++                        step,
++                        style: textTheme.bodySmall?.copyWith(
++                          color: scheme.onSurface,
++                          height: 1.4,
++                        ),
++                      ),
++                    ),
++                  ],
++                ),
++              ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _buildPresetCard(
++    BuildContext context,
++    NodeReferenceTexts texts,
++    NodePresetSpec preset,
++  ) {
++    final scheme = context.colorScheme;
++    final textTheme = context.textTheme;
++    final content = preset.buildContent(hostname: _hostname, zh: texts.zh);
++    return CommonCard(
++      type: CommonCardType.filled,
++      child: Padding(
++        padding: const EdgeInsets.all(14),
++        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.start,
++          children: [
++            Row(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Expanded(
++                  child: Column(
++                    crossAxisAlignment: CrossAxisAlignment.start,
++                    children: [
++                      Text(
++                        preset.title(texts.zh),
++                        style: textTheme.titleSmall?.copyWith(
++                          fontWeight: FontWeight.w600,
++                        ),
++                      ),
++                      const SizedBox(height: 3),
++                      Text(
++                        preset.summary(texts.zh),
++                        style: textTheme.bodySmall?.copyWith(
++                          color: scheme.onSurfaceVariant,
++                        ),
++                      ),
++                    ],
++                  ),
++                ),
++                const SizedBox(width: 8),
++                IconButton(
++                  visualDensity: VisualDensity.compact,
++                  tooltip: texts.copySnippet,
++                  onPressed: () => _copy(content),
++                  icon: const AppIcon(Icons.content_copy, size: 18),
++                ),
++                FilledButton.tonal(
++                  style: FilledButton.styleFrom(
++                    visualDensity: VisualDensity.compact,
++                    padding: const EdgeInsets.symmetric(horizontal: 12),
++                  ),
++                  onPressed: () =>
++                      widget.onApplyEdit(content, replaceAll: true),
++                  child: Text(texts.applyPreset),
++                ),
++              ],
++            ),
++            const SizedBox(height: 10),
++            Container(
++              width: double.infinity,
++              padding: const EdgeInsets.all(10),
++              decoration: BoxDecoration(
++                color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
++                borderRadius: BorderRadius.circular(10),
++              ),
++              child: SelectableText(
++                content.trimRight(),
++                style: textTheme.bodySmall?.copyWith(
++                  fontFamily: FontFamily.jetBrainsMono.value,
++                  fontSize: 12,
++                  height: 1.4,
++                ),
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _buildFieldCard(
++    BuildContext context,
++    NodeReferenceTexts texts,
++    NodeFieldSpec field,
++  ) {
++    final scheme = context.colorScheme;
++    final textTheme = context.textTheme;
++    final snippet = field.snippet;
++    return CommonCard(
++      type: CommonCardType.filled,
++      child: Padding(
++        padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
++        child: Row(
++          crossAxisAlignment: CrossAxisAlignment.start,
++          children: [
++            Expanded(
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Wrap(
++                    spacing: 6,
++                    runSpacing: 4,
++                    crossAxisAlignment: WrapCrossAlignment.center,
++                    children: [
++                      Text(
++                        field.key,
++                        style: textTheme.titleSmall?.copyWith(
++                          fontFamily: FontFamily.jetBrainsMono.value,
++                          fontWeight: FontWeight.w600,
++                        ),
++                      ),
++                      if (field.required)
++                        _buildBadge(
++                          context,
++                          label: texts.requiredBadge,
++                          background: scheme.primary.withValues(alpha: 0.14),
++                          foreground: scheme.primary,
++                        ),
++                      if (field.autoManaged)
++                        _buildBadge(
++                          context,
++                          label: texts.autoManagedBadge,
++                          background: scheme.secondaryContainer,
++                          foreground: scheme.onSecondaryContainer,
++                        ),
++                      _buildBadge(
++                        context,
++                        label: field.typeHint,
++                        background: scheme.onSurfaceVariant.withValues(
++                          alpha: 0.1,
++                        ),
++                        foreground: scheme.onSurfaceVariant,
++                      ),
++                    ],
++                  ),
++                  const SizedBox(height: 6),
++                  Text(
++                    field.description(texts.zh),
++                    style: textTheme.bodySmall?.copyWith(
++                      color: scheme.onSurfaceVariant,
++                      height: 1.4,
++                    ),
++                  ),
++                ],
++              ),
++            ),
++            if (snippet != null && !field.autoManaged) ...[
++              const SizedBox(width: 4),
++              IconButton.filledTonal(
++                visualDensity: VisualDensity.compact,
++                tooltip: texts.insertField,
++                onPressed: () => widget.onApplyEdit(
++                  snippet,
++                  replaceAll: false,
++                  topLevelKey: field.key,
++                ),
++                icon: const AppIcon(Icons.add, size: 18),
++              ),
++            ],
++          ],
++        ),
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final texts = NodeReferenceTexts.of(context);
++    final scheme = context.colorScheme;
++    final q = _query.trim().toLowerCase();
++
++    final showPresets =
++        _category == NodeReferenceCategory.all ||
++        _category == NodeReferenceCategory.presets;
++    final showFields = _category != NodeReferenceCategory.presets;
++
++    final presets = showPresets
++        ? [
++            for (final preset in widget.spec.presets)
++              if (_matchesPreset(preset, texts.zh, q)) preset,
++          ]
++        : const <NodePresetSpec>[];
++
++    final fields = showFields
++        ? [
++            for (final field in widget.spec.fields)
++              if (_matchesField(field, texts.zh, q)) field,
++          ]
++        : const <NodeFieldSpec>[];
++
++    final showWorkflow = _category == NodeReferenceCategory.all && q.isEmpty;
++
++    return ColoredBox(
++      color: scheme.surface,
++      child: Column(
++        children: [
++          Padding(
++            padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
++            child: TextField(
++              controller: _searchController,
++              onChanged: (value) => setState(() => _query = value),
++              style: context.textTheme.bodyMedium,
++              decoration: InputDecoration(
++                isDense: true,
++                filled: true,
++                fillColor: scheme.surfaceContainerHigh,
++                hintText: texts.searchHint,
++                prefixIcon: const AppIcon(Icons.search, size: 18),
++                suffixIcon: _query.isEmpty
++                    ? null
++                    : IconButton(
++                        visualDensity: VisualDensity.compact,
++                        onPressed: () {
++                          _searchController.clear();
++                          setState(() => _query = '');
++                        },
++                        icon: const AppIcon(Icons.clear, size: 18),
++                      ),
++                contentPadding: const EdgeInsets.symmetric(
++                  horizontal: 12,
++                  vertical: 10,
++                ),
++                border: OutlineInputBorder(
++                  borderRadius: BorderRadius.circular(12),
++                  borderSide: BorderSide.none,
++                ),
++              ),
++            ),
++          ),
++          SizedBox(
++            height: 36,
++            child: ListView.separated(
++              scrollDirection: Axis.horizontal,
++              padding: const EdgeInsets.symmetric(horizontal: 12),
++              itemCount: NodeReferenceCategory.values.length,
++              separatorBuilder: (_, _) => const SizedBox(width: 6),
++              itemBuilder: (context, index) {
++                final item = NodeReferenceCategory.values[index];
++                final selected = item == _category;
++                return ChoiceChip(
++                  label: Text(texts.categoryLabel(item)),
++                  selected: selected,
++                  showCheckmark: false,
++                  visualDensity: VisualDensity.compact,
++                  onSelected: (_) => setState(() => _category = item),
++                );
++              },
++            ),
++          ),
++          const SizedBox(height: 6),
++          Expanded(
++            child: (!showWorkflow && presets.isEmpty && fields.isEmpty)
++                ? Center(
++                    child: Text(
++                      texts.noMatch,
++                      style: context.textTheme.bodyMedium?.copyWith(
++                        color: scheme.onSurfaceVariant,
++                      ),
++                    ),
++                  )
++                : ListView(
++                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
++                    children: [
++                      if (showWorkflow) ...[
++                        _buildWorkflowCard(
++                          context,
++                          texts,
++                          widget.spec.workflow(texts.zh),
++                        ),
++                        const SizedBox(height: 12),
++                      ],
++                      if (presets.isNotEmpty) ...[
++                        ListHeader(
++                          title: texts.presetsHeader,
++                          padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
++                        ),
++                        for (final (i, preset) in presets.indexed) ...[
++                          if (i > 0) const SizedBox(height: 10),
++                          _buildPresetCard(context, texts, preset),
++                        ],
++                        if (fields.isNotEmpty) const SizedBox(height: 14),
++                      ],
++                      if (fields.isNotEmpty) ...[
++                        ListHeader(
++                          title: '${texts.fieldsHeader} (${fields.length})',
++                          padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
++                        ),
++                        for (final (i, field) in fields.indexed) ...[
++                          if (i > 0) const SizedBox(height: 8),
++                          _buildFieldCard(context, texts, field),
++                        ],
++                      ],
++                    ],
++                  ),
++          ),
++        ],
++      ),
++    );
++  }
++}
+diff --git a/lib/views/profiles/node_templates_data.dart b/lib/views/profiles/node_templates_data.dart
+new file mode 100644
+index 0000000..0417b11
+--- /dev/null
++++ b/lib/views/profiles/node_templates_data.dart
+@@ -0,0 +1,1182 @@
++import 'package:material_ui/material_ui.dart';
++
++enum NodeReferenceCategory {
++  all,
++  presets,
++  basic,
++  auth,
++  network,
++  routing,
++  dialer,
++}
++
++bool isNodeZhLocale(Locale locale) =>
++    locale.languageCode.toLowerCase().startsWith('zh');
++
++class NodeReferenceTexts {
++  final bool zh;
++
++  NodeReferenceTexts(Locale locale) : zh = isNodeZhLocale(locale);
++
++  factory NodeReferenceTexts.of(BuildContext context) =>
++      NodeReferenceTexts(Localizations.localeOf(context));
++
++  String get editTab => zh ? '编辑配置' : 'Edit Config';
++  String get referenceTab => zh ? '配置参考' : 'Reference';
++  String get toggleReferenceTooltip =>
++      zh ? '切换配置参考面板' : 'Toggle reference panel';
++  String get searchHint =>
++      zh ? '搜索字段名、链接格式或说明…' : 'Search fields, URI schemes, or notes…';
++  String get noMatch => zh ? '没有匹配的配置项' : 'No matching reference items';
++  String get workflowTitle => zh ? '快速上手' : 'Quick Workflow';
++  String get presetsHeader => zh ? '场景模板' : 'Scenario Presets';
++  String get fieldsHeader => zh ? '完整字段参考' : 'Field Reference';
++  String get applyPreset => zh ? '套用' : 'Use';
++  String get copySnippet => zh ? '复制' : 'Copy';
++  String get insertField => zh ? '插入到编辑器' : 'Insert into editor';
++  String get requiredBadge => zh ? '必填' : 'Required';
++  String get autoManagedBadge => zh ? '自动管理' : 'Auto-managed';
++  String insertedTip(String key) => zh ? '已插入 $key' : 'Inserted $key';
++  String fieldExistsTip(String key) =>
++      zh ? '编辑器中已包含 $key，已定位到对应位置' : '$key is already in the editor';
++  String get presetAppliedTip =>
++      zh ? '已套用模板，可直接修改并保存' : 'Preset applied to editor';
++  String get socksSubtitle => zh
++      ? '创建 SOCKS5 代理或落地节点，支持 YAML 与分享链接'
++      : 'Create a SOCKS5 proxy or landing node via YAML or share link';
++
++  String categoryLabel(NodeReferenceCategory category) => switch (category) {
++    NodeReferenceCategory.all => zh ? '全部' : 'All',
++    NodeReferenceCategory.presets => zh ? '常用模板' : 'Presets',
++    NodeReferenceCategory.basic => zh ? '基础' : 'Basic',
++    NodeReferenceCategory.auth => zh ? '认证与安全' : 'Auth & Security',
++    NodeReferenceCategory.network => zh ? '连接与对端' : 'Peers & Transport',
++    NodeReferenceCategory.routing => zh ? '路由与 DNS' : 'Routing & DNS',
++    NodeReferenceCategory.dialer => zh ? '拨号与复用' : 'Dialer & Mux',
++  };
++}
++
++class NodePresetSpec {
++  final String id;
++  final String titleZh;
++  final String titleEn;
++  final String summaryZh;
++  final String summaryEn;
++  final String Function({required String hostname, required bool zh})
++  buildContent;
++
++  const NodePresetSpec({
++    required this.id,
++    required this.titleZh,
++    required this.titleEn,
++    required this.summaryZh,
++    required this.summaryEn,
++    required this.buildContent,
++  });
++
++  String title(bool zh) => zh ? titleZh : titleEn;
++  String summary(bool zh) => zh ? summaryZh : summaryEn;
++}
++
++class NodeFieldSpec {
++  final String key;
++  final NodeReferenceCategory category;
++  final String typeHint;
++  final bool required;
++  final bool autoManaged;
++  final String descZh;
++  final String descEn;
++  final String? snippet;
++
++  const NodeFieldSpec({
++    required this.key,
++    required this.category,
++    required this.typeHint,
++    required this.descZh,
++    required this.descEn,
++    this.required = false,
++    this.autoManaged = false,
++    this.snippet,
++  });
++
++  String description(bool zh) => zh ? descZh : descEn;
++}
++
++class NodeProtocolSpec {
++  final String kind;
++  final String title;
++  final IconData icon;
++  final bool standardOnly;
++  final bool isOverlay;
++  final List<String> workflowZh;
++  final List<String> workflowEn;
++  final String Function({required String hostname, required bool zh})
++  buildStarter;
++  final List<NodePresetSpec> presets;
++  final List<NodeFieldSpec> fields;
++
++  const NodeProtocolSpec({
++    required this.kind,
++    required this.title,
++    required this.icon,
++    required this.standardOnly,
++    required this.isOverlay,
++    required this.workflowZh,
++    required this.workflowEn,
++    required this.buildStarter,
++    required this.presets,
++    required this.fields,
++  });
++
++  List<String> workflow(bool zh) => zh ? workflowZh : workflowEn;
++
++  String starterTemplate(Locale locale, {required String hostname}) =>
++      buildStarter(hostname: hostname, zh: isNodeZhLocale(locale));
++}
++
++const List<NodeFieldSpec> _commonDialerFields = [
++  NodeFieldSpec(
++    key: 'dialer-proxy',
++    category: NodeReferenceCategory.dialer,
++    typeHint: 'managed by UI',
++    autoManaged: true,
++    descZh: '前置代理链：Bettbox 导入节点时会自动移除 YAML 中的 dialer-proxy，改为在节点详情页将用途设为「落地节点」并选择「前置代理」生成。',
++    descEn: 'Chained front proxy: stripped on import and generated automatically when you set Node role to Landing node and pick a Front proxy in Bettbox.',
++  ),
++  NodeFieldSpec(
++    key: 'ip-version',
++    category: NodeReferenceCategory.dialer,
++    typeHint: 'dual | ipv4 | ipv6 | ipv4-prefer | ipv6-prefer',
++    descZh: '底层拨号与解析地址族偏好，默认 dual。',
++    descEn: 'Underlay dial and DNS address family preference (default: dual).',
++    snippet: 'ip-version: dual',
++  ),
++  NodeFieldSpec(
++    key: 'interface-name',
++    category: NodeReferenceCategory.dialer,
++    typeHint: 'string',
++    descZh: '直连拨号时绑定的本机网卡名称（如 wlan0、eth0）；使用前置代理时由前置负责拨号。',
++    descEn: 'Bind direct underlay sockets to a specific OS network interface (ignored when dialing via a front proxy).',
++    snippet: 'interface-name: wlan0',
++  ),
++  NodeFieldSpec(
++    key: 'routing-mark',
++    category: NodeReferenceCategory.dialer,
++    typeHint: 'int',
++    descZh: 'Linux 直连拨号套接字的 SO_MARK 路由标记。',
++    descEn: 'Linux SO_MARK routing mark applied to direct underlay sockets.',
++    snippet: 'routing-mark: 6666',
++  ),
++  NodeFieldSpec(
++    key: 'smux',
++    category: NodeReferenceCategory.dialer,
++    typeHint: 'map (sing-mux)',
++    descZh: '高级：Mihomo 通用 sing-mux 多路复用封装（protocol 可选 smux/yamux/h2mux）。常规 SOCKS5 服务器或组网对端不支持该封装，仅在对端专门部署了 sing-mux 服务端时启用。',
++    descEn: 'Advanced: Mihomo generic sing-mux wrapper (smux/yamux/h2mux). Standard SOCKS5 servers and mesh peers do not speak sing-mux; enable only with a compatible remote mux server.',
++    snippet:
++        'smux:\n'
++        '  enabled: true\n'
++        '  protocol: smux\n'
++        '  max-connections: 4\n'
++        '  min-streams: 4\n'
++        '  only-tcp: true',
++  ),
++];
++
++const List<NodeFieldSpec> _overlayStateDirField = [
++  NodeFieldSpec(
++    key: 'state-dir',
++    category: NodeReferenceCategory.auth,
++    typeHint: 'overlay/<id>',
++    autoManaged: true,
++    descZh: '本机设备身份与状态目录：Bettbox 会自动为每个组网节点分配独立的 overlay/<id> 目录并清理已删除节点，导入时会自动忽略手写的 state-dir，以确保「组网状态」卡片正常工作。',
++    descEn: 'Node identity directory: Bettbox automatically isolates each overlay node under overlay/<id> and strips manual state-dir values so live status, login links, and pruning work reliably.',
++  ),
++];
++
++final NodeProtocolSpec socksProtocolSpec = NodeProtocolSpec(
++  kind: 'socks5',
++  title: 'SOCKS',
++  icon: Icons.settings_ethernet_rounded,
++  standardOnly: false,
++  isOverlay: false,
++  workflowZh: const [
++    '填写 server 与 port（或直接在编辑区粘贴 socks5://、socks://、tg://socks?...、https://t.me/socks?... 分享链接）并点右上角保存。',
++    '用作住宅家宽/专线落地时，保存后将节点用途设为「落地节点」并选择「前置代理」；局域网或本地直连网关则选「常规节点」。',
++    '在节点详情页点击「连通检测」即可验证直连或经由前置代理的完整链路延迟。',
++  ],
++  workflowEn: const [
++    'Fill in server and port (or paste a socks5://, socks://, tg://socks?..., or https://t.me/socks?... link directly in the editor) and tap Save.',
++    'For residential/chained exit nodes, keep Landing node and select a Front proxy; for direct LAN/local gateways, switch to Regular node.',
++    'Tap Connectivity test on the node page to verify end-to-end reachability.',
++  ],
++  buildStarter: ({required hostname, required zh}) => zh
++      ? 'name: SOCKS5\n'
++            'type: socks5\n'
++            '# 必填：服务器域名、IPv4 或 IPv6（也可直接粘贴 socks5:// 或 tg://socks 链接）\n'
++            'server: ""\n'
++            'port: 1080\n'
++            '# 可选：账号密码认证（RFC 1929）\n'
++            '# username: ""\n'
++            '# password: ""\n'
++            'udp: true\n'
++      : 'name: SOCKS5\n'
++            'type: socks5\n'
++            '# Required: server hostname, IPv4, or IPv6 (or paste a socks5:// or tg://socks link)\n'
++            'server: ""\n'
++            'port: 1080\n'
++            '# Optional: RFC 1929 username/password authentication\n'
++            '# username: ""\n'
++            '# password: ""\n'
++            'udp: true\n',
++  presets: [
++    NodePresetSpec(
++      id: 'socks-auth',
++      titleZh: '标准账号密码 SOCKS5（家宽/专线常用）',
++      titleEn: 'Authenticated SOCKS5 (Residential / Exit)',
++      summaryZh: '启用 RFC 1929 用户名密码认证与 UDP 转发',
++      summaryEn: 'RFC 1929 username/password authentication with UDP relay',
++      buildContent: ({required hostname, required zh}) =>
++          'name: SOCKS5\n'
++          'type: socks5\n'
++          'server: 203.0.113.10\n'
++          'port: 1080\n'
++          'username: "my-user"\n'
++          'password: "my-password"\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'socks-tls',
++      titleZh: 'SOCKS5 over TLS（证书校验 / 指纹固定）',
++      titleEn: 'SOCKS5 over TLS (Cert Verify / SHA-256 Pin)',
++      summaryZh: '使用 TLS 封装 SOCKS5 连接，可指定证书域名或 SHA-256 指纹',
++      summaryEn:
++          'Wrap SOCKS5 in TLS with optional DNS name check or SHA-256 pin',
++      buildContent: ({required hostname, required zh}) =>
++          'name: SOCKS5-TLS\n'
++          'type: socks5\n'
++          'server: socks.example.com\n'
++          'port: 443\n'
++          'username: "my-user"\n'
++          'password: "my-password"\n'
++          'tls: true\n'
++          'skip-cert-verify: false\n'
++          '# name-cert-verify: socks.example.com\n'
++          '# fingerprint: "<64-hex-sha256>"\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'socks-uri',
++      titleZh: '分享链接格式（socks5:// 与 Telegram 链接）',
++      titleEn: 'Share URI Formats (socks5:// & Telegram)',
++      summaryZh: '支持明文、URL 编码、Base64、TLS 与 tg://socks / t.me/socks',
++      summaryEn: 'Supports plain, URL-escaped, Base64, TLS, and tg://socks / t.me/socks',
++      buildContent: ({required hostname, required zh}) => zh
++          ? '# 支持以下任意分享链接格式（每行一条，# 开头注释会自动忽略）：\n'
++                '# socks5://user:pass@203.0.113.10:1080#Home-SOCKS\n'
++                '# socks5s://user:pass@socks.example.com:443?sni=socks.example.com#TLS-SOCKS\n'
++                '# tg://socks?server=203.0.113.10&port=1080&user=alice&pass=secret#TG-SOCKS\n'
++                '# https://t.me/socks?server=203.0.113.10&port=1080&user=alice&pass=secret\n'
++                'socks5://user:pass@203.0.113.10:1080#SOCKS5\n'
++          : '# Any of the following URI formats are accepted (# comments are ignored):\n'
++                '# socks5://user:pass@203.0.113.10:1080#Home-SOCKS\n'
++                '# socks5s://user:pass@socks.example.com:443?sni=socks.example.com#TLS-SOCKS\n'
++                '# tg://socks?server=203.0.113.10&port=1080&user=alice&pass=secret#TG-SOCKS\n'
++                '# https://t.me/socks?server=203.0.113.10&port=1080&user=alice&pass=secret\n'
++                'socks5://user:pass@203.0.113.10:1080#SOCKS5\n',
++    ),
++  ],
++  fields: [
++    const NodeFieldSpec(
++      key: 'name',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      required: true,
++      descZh: '策略组中显示的节点名称；重名时应用会自动追加序号。',
++      descEn:
++          'Display name shown in proxy groups (auto-deduplicated if needed).',
++    ),
++    const NodeFieldSpec(
++      key: 'type',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'socks5',
++      required: true,
++      descZh: '固定为 socks5（导入时也兼容写 socks 或 socks5h 并自动规范化为 socks5）。',
++      descEn: 'Set to socks5 (aliases socks and socks5h are normalized automatically).',
++    ),
++    const NodeFieldSpec(
++      key: 'server',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      required: true,
++      descZh: 'SOCKS5 服务器域名、IPv4 或 IPv6 地址（如 203.0.113.10 或 2001:db8::1，请勿带 socks5:// 前缀）。',
++      descEn: 'SOCKS5 server hostname, IPv4, or IPv6 literal (without socks5:// scheme).',
++      snippet: 'server: 203.0.113.10',
++    ),
++    const NodeFieldSpec(
++      key: 'port',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'int (1–65535)',
++      required: true,
++      descZh: 'SOCKS5 服务器 TCP 端口（1–65535，常见如 1080）。',
++      descEn: 'SOCKS5 server TCP port between 1 and 65535 (commonly 1080).',
++      snippet: 'port: 1080',
++    ),
++    const NodeFieldSpec(
++      key: 'udp',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool = false',
++      descZh:
++          '启用 RFC 1928 UDP ASSOCIATE 转发。YAML 省略时内核默认为 false；分享链接与模板默认开启 true。',
++      descEn: 'Enable RFC 1928 UDP ASSOCIATE relay (YAML default is false; enabled in starter template and URI imports).',
++      snippet: 'udp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'username',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh: 'RFC 1929 认证用户名；非空时向服务端发起用户名/密码握手。',
++      descEn: 'RFC 1929 username; authentication is negotiated when non-empty.',
++      snippet: 'username: "user"',
++    ),
++    const NodeFieldSpec(
++      key: 'password',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh: 'RFC 1929 认证密码；包含冒号 : 或 # 等特殊字符时请用双引号包裹。',
++      descEn: 'RFC 1929 password; wrap in double quotes if it contains : or #.',
++      snippet: 'password: "password"',
++    ),
++    const NodeFieldSpec(
++      key: 'tls',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool = false',
++      descZh: '启用 SOCKS5 over TLS 加密传输（TLS SNI 默认取 server；Mihomo socks5 无独立 sni 或 client-fingerprint 字段）。',
++      descEn: 'Wrap SOCKS5 in TLS (SNI defaults to server; Mihomo socks5 has no separate sni or client-fingerprint field).',
++      snippet: 'tls: true',
++    ),
++    const NodeFieldSpec(
++      key: 'skip-cert-verify',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool = false',
++      descZh: '开启 tls 时跳过服务端证书链与域名校验（仅建议自签名测试环境开启）。',
++      descEn: 'Skip server TLS certificate verification when tls is enabled.',
++      snippet: 'skip-cert-verify: true',
++    ),
++    const NodeFieldSpec(
++      key: 'name-cert-verify',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh: '开启 tls 且以 IP 连接服务器时，指定校验证书所使用的期望域名。',
++      descEn: 'Expected DNS name used to verify the server TLS certificate when connecting by IP.',
++      snippet: 'name-cert-verify: proxy.example.com',
++    ),
++    const NodeFieldSpec(
++      key: 'fingerprint',
++      category: NodeReferenceCategory.auth,
++      typeHint: '64-hex SHA-256',
++      descZh: '固定服务端或上级 CA 证书的 64 位十六进制 SHA-256 指纹（可含冒号；注意此项为证书固定，不可填 chrome 等浏览器指纹）。',
++      descEn: 'Pin server/CA TLS certificate SHA-256 hex digest (64 hex chars; for certificate pinning, not uTLS browser names).',
++      snippet: 'fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"',
++    ),
++    const NodeFieldSpec(
++      key: 'certificate',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'PEM | path',
++      descZh: '双向 TLS（mTLS）客户端证书：可填写完整 PEM 内容或内核数据目录下的相对路径，需配合 private-key。',
++      descEn: 'Client TLS certificate for mTLS (inline PEM or core-relative file path; pair with private-key).',
++      snippet: 'certificate: certs/client.crt',
++    ),
++    const NodeFieldSpec(
++      key: 'private-key',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'PEM | path',
++      descZh: '双向 TLS（mTLS）客户端私钥：可填写完整 PEM 内容或内核数据目录下的相对路径。',
++      descEn: 'Client TLS private key for mTLS (inline PEM or core-relative file path).',
++      snippet: 'private-key: certs/client.key',
++    ),
++    const NodeFieldSpec(
++      key: 'tfo',
++      category: NodeReferenceCategory.dialer,
++      typeHint: 'bool = false',
++      descZh: '直连拨号时启用 TCP Fast Open。',
++      descEn: 'Enable TCP Fast Open on direct underlay connections.',
++      snippet: 'tfo: true',
++    ),
++    const NodeFieldSpec(
++      key: 'mptcp',
++      category: NodeReferenceCategory.dialer,
++      typeHint: 'bool = false',
++      descZh: '直连拨号时启用 Multipath TCP（需系统内核支持）。',
++      descEn: 'Enable Multipath TCP on direct underlay connections.',
++      snippet: 'mptcp: true',
++    ),
++    ..._commonDialerFields,
++  ],
++);
++
++final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
++  kind: 'easytier',
++  title: 'EasyTier',
++  icon: Icons.device_hub,
++  standardOnly: true,
++  isOverlay: true,
++  workflowZh: const [
++    '仅标准版支持。填写与其他组网设备一致的 network-name、network-secret 与可达的 peers 地址后点击保存。',
++    '在节点页面的「组网状态」卡片点击「连接」，连接成功后将显示本机虚拟 IPv4 与在线对端列表（无需网页登录）。',
++    '点击「组网状态」中的「添加分流规则」，一键将组网网段通过 TUN 路由到此节点（组网内流量仅支持 IPv4）。',
++  ],
++  workflowEn: const [
++    'Standard build only. Fill in matching network-name, network-secret, and reachable peers, then tap Save.',
++    'Tap Connect in the Network status card to view your virtual IPv4 and online peers (no browser login needed).',
++    'Tap Add routing rules in Network status to route mesh IPv4 subnets through TUN to this node.',
++  ],
++  buildStarter: ({required hostname, required zh}) => zh
++      ? 'name: EasyTier\n'
++            'type: easytier\n'
++            '# 本机在组网中显示的设备名\n'
++            'hostname: $hostname\n'
++            '# 必填：与其他设备保持一致的网络名和共享密钥\n'
++            'network-name: ""\n'
++            'network-secret: ""\n'
++            '# 自动分配虚拟 IPv4 地址（如需固定地址请改设 ipv4）\n'
++            'dhcp: true\n'
++            '# 入口节点地址，可替换为自建服务器（tcp:// 或 udp://）\n'
++            'peers:\n'
++            '  - tcp://public.easytier.top:11010\n'
++            'udp: true\n'
++      : 'name: EasyTier\n'
++            'type: easytier\n'
++            '# Device name shown in the network\n'
++            'hostname: $hostname\n'
++            '# Required: network name and secret shared with your peers\n'
++            'network-name: ""\n'
++            'network-secret: ""\n'
++            '# Auto-assign virtual IPv4 (or set ipv4 manually)\n'
++            'dhcp: true\n'
++            '# Entry peer URI; replace with your own server if self-hosted\n'
++            'peers:\n'
++            '  - tcp://public.easytier.top:11010\n'
++            'udp: true\n',
++  presets: [
++    NodePresetSpec(
++      id: 'et-private',
++      titleZh: '自建对端 + 私有加密组网',
++      titleEn: 'Self-Hosted Peer + Encrypted Private Mesh',
++      summaryZh: '连接自建 TCP 对端，开启加密、私有网络隔离与低延迟选路',
++      summaryEn: 'Self-hosted TCP peer with encryption, private mode, and latency-first routing',
++      buildContent: ({required hostname, required zh}) =>
++          'name: EasyTier\n'
++          'type: easytier\n'
++          'hostname: $hostname\n'
++          'network-name: "my-mesh"\n'
++          'network-secret: "replace-with-secret"\n'
++          'dhcp: true\n'
++          'peers:\n'
++          '  - "tcp://peer.example.com:11010"\n'
++          'enable-encryption: true\n'
++          'private-mode: true\n'
++          'latency-first: true\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'et-static-subnet',
++      titleZh: '静态虚拟 IPv4 + 子网路由 / 远端出口',
++      titleEn: 'Static IPv4 + Subnet / Exit Node Routing',
++      summaryZh: '指定固定组网 IPv4、远端出口节点与发布的局域网网段',
++      summaryEn:
++          'Static mesh IPv4 with remote exit node and advertised LAN CIDR',
++      buildContent: ({required hostname, required zh}) =>
++          'name: EasyTier\n'
++          'type: easytier\n'
++          'hostname: $hostname\n'
++          'network-name: "my-mesh"\n'
++          'network-secret: "replace-with-secret"\n'
++          'ipv4: "10.144.0.20/24"\n'
++          'dhcp: false\n'
++          'peers:\n'
++          '  - "tcp://peer.example.com:11010"\n'
++          'exit-nodes:\n'
++          '  - "10.144.0.1"\n'
++          'proxy-networks:\n'
++          '  - "192.168.50.0/24"\n'
++          'mtu: 1380\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'et-secure',
++      titleZh: '对端公钥固定 + X25519 安全握手',
++      titleEn: 'Pinned Peer Key + X25519 Secure Handshake',
++      summaryZh: '在对端 URI 附加 peer-public-key 并使用固定本机私钥',
++      summaryEn: 'Pin peer public key in URI and supply stable local X25519 private key',
++      buildContent: ({required hostname, required zh}) =>
++          'name: EasyTier\n'
++          'type: easytier\n'
++          'hostname: $hostname\n'
++          'network-name: "my-mesh"\n'
++          'network-secret: "replace-with-secret"\n'
++          'dhcp: true\n'
++          'peers:\n'
++          '  - "tcp://peer.example.com:11010?peer-public-key=<peer-base64-pubkey>"\n'
++          'secure-mode: true\n'
++          'local-private-key: "<local-base64-x25519-privkey>"\n'
++          'udp: true\n',
++    ),
++  ],
++  fields: [
++    const NodeFieldSpec(
++      key: 'network-name',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      required: true,
++      descZh: '组网名称，必须与网络内其他对端一致（不能为空）。',
++      descEn: 'Mesh network name shared with peers (required, non-empty).',
++      snippet: 'network-name: "my-mesh"',
++    ),
++    const NodeFieldSpec(
++      key: 'network-secret',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh: '组网共享密钥；如网络设置了密钥，请与对端保持一致。',
++      descEn: 'Shared network secret matching your mesh peers.',
++      snippet: 'network-secret: "your-secret"',
++    ),
++    const NodeFieldSpec(
++      key: 'peers',
++      category: NodeReferenceCategory.network,
++      typeHint: 'list<uri>',
++      required: true,
++      descZh: '对端 URI 列表（支持 tcp:// 或 udp://，不支持 FakeTCP；未配置监听时必填）。可在末尾追加 ?peer-public-key=<base64>（或 peer_public_key）固定对端公钥。',
++      descEn: 'Peer URIs using tcp:// or udp:// (required when listeners are empty; FakeTCP unsupported). Append ?peer-public-key=<base64> to pin a peer.',
++      snippet: 'peers:\n  - "tcp://peer.example.com:11010"',
++    ),
++    const NodeFieldSpec(
++      key: 'hostname',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      descZh: '组网中向其他节点展示的本机设备名。',
++      descEn: 'Hostname visible to other peers in the mesh.',
++      snippet: 'hostname: bettbox-device',
++    ),
++    const NodeFieldSpec(
++      key: 'instance-name',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      descZh: '本地 EasyTier 实例标识名称，省略时默认取节点 name。',
++      descEn: 'Local EasyTier instance name (defaults to node name).',
++      snippet: 'instance-name: laptop-mesh',
++    ),
++    const NodeFieldSpec(
++      key: 'ipv4',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'CIDR / IPv4',
++      descZh: '手动指定未占用的组网静态虚拟 IPv4（如 10.144.0.20/24），填写后无需开启 dhcp。',
++      descEn: 'Static virtual IPv4 CIDR (e.g. 10.144.0.20/24); leave dhcp false when set.',
++      snippet: 'ipv4: "10.144.0.20/24"',
++    ),
++    const NodeFieldSpec(
++      key: 'dhcp',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'bool = true',
++      descZh: '自动协商组网 IPv4 地址；省略 ipv4 时内核也会自动开启 DHCP。',
++      descEn: 'Automatically assign virtual IPv4 (auto-enabled whenever ipv4 is omitted).',
++      snippet: 'dhcp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'udp',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool = false',
++      descZh: '允许上层应用经由此组网出站发送 UDP 流量（与对端 URI 用 tcp:// 还是 udp:// 无关）。',
++      descEn: 'Allow apps to send UDP traffic over the mesh (independent of peer URI protocol).',
++      snippet: 'udp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'listeners',
++      category: NodeReferenceCategory.network,
++      typeHint: 'list<uri>',
++      descZh:
++          '本地监听地址列表（如 tcp://0.0.0.0:11010），允许其他对端主动连入；仅监听节点可省略 peers（需直连拨号）。',
++      descEn: 'Inbound listener URIs (e.g. tcp://0.0.0.0:11010). Listener-only nodes may omit peers.',
++      snippet: 'listeners:\n  - "tcp://0.0.0.0:11010"',
++    ),
++    const NodeFieldSpec(
++      key: 'no-listener',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '设为 true 时完全不监听入站（此时必须填写 peers，且不可同时写 listeners）；单独设为 false 会默认监听 tcp://0.0.0.0:11010。',
++      descEn: 'When true, disables all listeners (requires peers and conflicts with listeners); false alone opens tcp://0.0.0.0:11010.',
++      snippet: 'no-listener: true',
++    ),
++    const NodeFieldSpec(
++      key: 'mapped-listeners',
++      category: NodeReferenceCategory.network,
++      typeHint: 'list<uri>',
++      descZh: '向对端公布的公网端口映射地址（需先在网关/NAT 配置转发到本机监听端口）。',
++      descEn: 'External port-forwarded listener URIs advertised to peers.',
++      snippet: 'mapped-listeners:\n  - "tcp://gateway.example.com:21110"',
++    ),
++    const NodeFieldSpec(
++      key: 'exit-nodes',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'list<IPv4>',
++      descZh: '远端出口对端的虚拟 IPv4 列表（对端需开启出口服务）。',
++      descEn:
++          'Virtual IPv4 addresses of remote peers offering exit-node routing.',
++      snippet: 'exit-nodes:\n  - "10.144.0.1"',
++    ),
++    const NodeFieldSpec(
++      key: 'enable-exit-node',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool',
++      descZh: '允许其他组网对端将本机作为出口节点。',
++      descEn: 'Allow other mesh peers to route traffic out through this node.',
++      snippet: 'enable-exit-node: true',
++    ),
++    const NodeFieldSpec(
++      key: 'proxy-networks',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'list<CIDR>',
++      descZh: '向组网发布本机可达的子网网段（例如本机所在的局域网 CIDR）。',
++      descEn: 'Subnets reachable from this device to advertise to the mesh.',
++      snippet: 'proxy-networks:\n  - "192.168.50.0/24"',
++    ),
++    const NodeFieldSpec(
++      key: 'latency-first',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool',
++      descZh: '优先选择延迟更低的组网路径（中继延迟低于直连时可自动走更快路径）。',
++      descEn: 'Prefer lower-latency paths across the mesh.',
++      snippet: 'latency-first: true',
++    ),
++    const NodeFieldSpec(
++      key: 'disable-p2p',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '禁用自动点对点打洞直连，仅使用已配置的连接或中继转发。',
++      descEn: 'Disable automatic P2P hole-punching and use configured links/relays only.',
++      snippet: 'disable-p2p: true',
++    ),
++    const NodeFieldSpec(
++      key: 'mtu',
++      category: NodeReferenceCategory.network,
++      typeHint: 'int',
++      descZh: '虚拟组网接口 MTU（字节，如 1380），按组网环境调整。',
++      descEn: 'Virtual mesh MTU in bytes (e.g. 1380).',
++      snippet: 'mtu: 1380',
++    ),
++    const NodeFieldSpec(
++      key: 'accept-dns',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool',
++      descZh: '启用 EasyTier MagicDNS 选项；若需在 Mihomo DNS 中按域解析组网主机，可配置 easytier://<节点名>。',
++      descEn: 'Enable EasyTier MagicDNS; for Mihomo DNS zone queries, use resolver easytier://<NodeName>.',
++      snippet: 'accept-dns: true',
++    ),
++    const NodeFieldSpec(
++      key: 'tld-dns-zone',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'string',
++      descZh: '组网顶级域名后缀（默认 et.net.，如 mesh-laptop.et.net）。',
++      descEn: 'Mesh DNS zone suffix (e.g. "et.net.").',
++      snippet: 'tld-dns-zone: "et.net."',
++    ),
++    const NodeFieldSpec(
++      key: 'enable-encryption',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool',
++      descZh: '是否加密对端之间传输的数据报文。',
++      descEn: 'Encrypt traffic exchanged between peers.',
++      snippet: 'enable-encryption: true',
++    ),
++    const NodeFieldSpec(
++      key: 'encryption-algorithm',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh: '组网约定的加密算法（如 aes-gcm、chacha20 等，需与对端一致）。',
++      descEn: 'Cipher algorithm agreed on by your mesh (e.g. aes-gcm).',
++      snippet: 'encryption-algorithm: aes-gcm',
++    ),
++    const NodeFieldSpec(
++      key: 'private-mode',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool',
++      descZh: '私有模式：拒绝网络名或密钥不匹配的外部节点连接或中继。',
++      descEn: 'Reject connections from foreign networks with a different name/secret.',
++      snippet: 'private-mode: true',
++    ),
++    const NodeFieldSpec(
++      key: 'secure-mode',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool',
++      descZh: '启用安全握手认证；填写了 local-private-key 或 peer-public-key 时会自动开启（此时设为 false 会报错）。',
++      descEn: 'Enable secure handshakes (auto-enabled when local keys or peer-public-key are present).',
++      snippet: 'secure-mode: true',
++    ),
++    const NodeFieldSpec(
++      key: 'local-private-key',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'base64 X25519',
++      descZh: '固定本机安全握手身份所使用的 Base64 X25519 私钥。',
++      descEn:
++          'Base64 X25519 private key for a persistent secure node identity.',
++      snippet: 'local-private-key: "<local-base64-x25519-private-key>"',
++    ),
++    const NodeFieldSpec(
++      key: 'local-public-key',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'base64 X25519',
++      descZh: '可选本机公钥，必须与 local-private-key 配套填写。',
++      descEn:
++          'Optional matching X25519 public key (requires local-private-key).',
++      snippet: 'local-public-key: "<local-base64-x25519-public-key>"',
++    ),
++    const NodeFieldSpec(
++      key: 'enable-kcp-proxy',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '请求通过 KCP 代理传输出站 TCP 流（需运行环境提供对应引擎支持）。',
++      descEn: 'Request KCP proxy for outgoing TCP streams.',
++      snippet: 'enable-kcp-proxy: true',
++    ),
++    const NodeFieldSpec(
++      key: 'disable-kcp-input',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '拒绝传入的 KCP 代理流。',
++      descEn: 'Refuse incoming KCP proxy streams.',
++      snippet: 'disable-kcp-input: true',
++    ),
++    const NodeFieldSpec(
++      key: 'enable-quic-proxy',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '请求通过 QUIC 代理传输出站 TCP 流。',
++      descEn: 'Request QUIC proxy for outgoing TCP streams.',
++      snippet: 'enable-quic-proxy: true',
++    ),
++    const NodeFieldSpec(
++      key: 'disable-quic-input',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '拒绝传入的 QUIC 代理流。',
++      descEn: 'Refuse incoming QUIC proxy streams.',
++      snippet: 'disable-quic-input: true',
++    ),
++    ..._overlayStateDirField,
++    ..._commonDialerFields,
++  ],
++);
++
++final NodeProtocolSpec zerotierProtocolSpec = NodeProtocolSpec(
++  kind: 'zerotier',
++  title: 'ZeroTier',
++  icon: Icons.lan_outlined,
++  standardOnly: true,
++  isOverlay: true,
++  workflowZh: const [
++    '仅标准版支持。在 network 中填入 16 位十六进制网络 ID（建议保留双引号避免前导 0 丢失）并点击保存。',
++    '在节点页面的「组网状态」点「连接」；若为私有网络，点按「本机」复制显示的 10 位设备 ID，前往 ZeroTier 控制台勾选授权。',
++    '授权并连接成功后，点「添加分流规则」将分配的托管网段经 TUN 指向此节点。',
++  ],
++  workflowEn: const [
++    'Standard build only. Enter your 16-digit hex network ID in quotes and tap Save.',
++    'Tap Connect in Network status; for private networks, tap This device to copy the 10-digit ID and authorize it in your ZeroTier controller.',
++    'Once connected, tap Add routing rules to route managed subnets through TUN to this node.',
++  ],
++  buildStarter: ({required hostname, required zh}) => zh
++      ? 'name: ZeroTier\n'
++            'type: zerotier\n'
++            '# 必填：在 ZeroTier 控制台复制 16 位十六进制网络 ID（保留引号）\n'
++            'network: ""\n'
++            'udp: true\n'
++      : 'name: ZeroTier\n'
++            'type: zerotier\n'
++            '# Required: copy the 16-digit hex network ID from your ZeroTier console\n'
++            'network: ""\n'
++            'udp: true\n',
++  presets: [
++    NodePresetSpec(
++      id: 'zt-basic',
++      titleZh: '标准网络加入（开启 UDP 与加密握手）',
++      titleEn: 'Standard Network Join (UDP + Encrypted Hello)',
++      summaryZh: '通过 16 位网络 ID 加入 ZeroTier 虚拟局域网',
++      summaryEn: 'Join a ZeroTier network by its 16-character hex ID',
++      buildContent: ({required hostname, required zh}) =>
++          'name: ZeroTier\n'
++          'type: zerotier\n'
++          'network: "0123456789abcdef"\n'
++          'encrypted-hello: true\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'zt-tcp-relay',
++      titleZh: '前置代理 / 强制 TCP 中继模式',
++      titleEn: 'Front Proxy / Forced TCP Relay Mode',
++      summaryZh: '当前置代理不支持 UDP 或 UDP 受阻时，强制经 TCP 中继传输报文',
++      summaryEn: 'Force ZeroTier packet transport over TCP relay when UDP is blocked or behind TCP front proxy',
++      buildContent: ({required hostname, required zh}) =>
++          'name: ZeroTier-TCP\n'
++          'type: zerotier\n'
++          'network: "0123456789abcdef"\n'
++          'tcp-fallback-mode: force\n'
++          '# tcp-fallback-relay: "relay.example.com:443"\n'
++          'low-bandwidth: true\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'zt-moon-dns',
++      titleZh: '自建 Moon 节点与组网远端 DNS',
++      titleEn: 'Custom Moon Orbit & Remote Mesh DNS',
++      summaryZh: '配置补充根 Moon（orbit）并通过组网内 DNS 解析域名',
++      summaryEn: 'Attach a custom Moon root (orbit) and resolve names over ZeroTier DNS',
++      buildContent: ({required hostname, required zh}) =>
++          'name: ZeroTier-Moon\n'
++          'type: zerotier\n'
++          'network: "0123456789abcdef"\n'
++          'remote-dns-resolve: true\n'
++          'dns:\n'
++          '  - "10.147.17.1"\n'
++          'orbit:\n'
++          '  - world: "000000a1b2c3d4e5"\n'
++          '    seed: "a1b2c3d4e5"\n'
++          'mtu: 1400\n'
++          'udp: true\n',
++    ),
++  ],
++  fields: [
++    const NodeFieldSpec(
++      key: 'network',
++      category: NodeReferenceCategory.basic,
++      typeHint: '16-hex string',
++      required: true,
++      descZh: 'ZeroTier 16 位十六进制网络 ID，请使用双引号包裹以保留前导 0。',
++      descEn: '16-character hexadecimal ZeroTier network ID (keep quoted to preserve leading zeros).',
++      snippet: 'network: "0123456789abcdef"',
++    ),
++    const NodeFieldSpec(
++      key: 'udp',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool = false',
++      descZh: '允许应用经由此节点发送 UDP 流量（关闭时 ZeroTier 底层仍可用 UDP 与对端通信）。',
++      descEn: 'Allow applications to send UDP over ZeroTier (ZeroTier underlay can still use UDP when false).',
++      snippet: 'udp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'identity-secret',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'secret string',
++      descZh: '可选：直接粘贴完整的私有 identity.secret 文本（非文件路径）。显式指定时优先使用且不会写入磁盘；省略时自动生成并持久化在节点独立目录中。切勿让两个运行中的节点共用同一身份。',
++      descEn: 'Optional full private identity.secret text (not a file path). Overrides saved identity without writing to disk; never run two nodes with the same identity.',
++      snippet: 'identity-secret: "<paste-full-identity.secret>"',
++    ),
++    const NodeFieldSpec(
++      key: 'remote-dns-resolve',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool = false',
++      descZh: '通过 ZeroTier 网络解析目标域名：优先使用下方 dns 列表，其次使用控制器下发 DNS。',
++      descEn: 'Resolve target hostnames over ZeroTier (uses dns list first, then controller DNS).',
++      snippet: 'remote-dns-resolve: true',
++    ),
++    const NodeFieldSpec(
++      key: 'dns',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'list<server>',
++      descZh: '开启 remote-dns-resolve 时使用的组网内可达 DNS 服务器列表。',
++      descEn: 'DNS servers reachable over a managed route when remote-dns-resolve is true.',
++      snippet: 'dns:\n  - "10.147.17.1"',
++    ),
++    const NodeFieldSpec(
++      key: 'mtu',
++      category: NodeReferenceCategory.network,
++      typeHint: 'int (1280–10000)',
++      descZh: '限制虚拟网络 MTU（1280–10000 字节），省略时遵循控制器网络下发值。',
++      descEn: 'Cap virtual network MTU in bytes (1280–10000); omit to follow controller config.',
++      snippet: 'mtu: 1400',
++    ),
++    const NodeFieldSpec(
++      key: 'physical-mtu',
++      category: NodeReferenceCategory.network,
++      typeHint: 'int (510–10324)',
++      descZh: '底层物理传输报文 MTU（默认 1432）。',
++      descEn: 'Wire transport packet MTU in bytes (510–10324, default 1432).',
++      snippet: 'physical-mtu: 1432',
++    ),
++    const NodeFieldSpec(
++      key: 'ip-stack',
++      category: NodeReferenceCategory.network,
++      typeHint: 'map {mode, congestion-controller}',
++      descZh: '用户态协议栈配置：mode 可选 auto（默认 mips）、mips、gvisor；congestion-controller 可选 cubic、reno、bbr、bbr3。',
++      descEn: 'Userspace IP stack: mode (auto/mips/gvisor) and congestion-controller (cubic/reno/bbr/bbr3).',
++      snippet:
++          'ip-stack:\n'
++          '  mode: auto\n'
++          '  congestion-controller: bbr',
++    ),
++    const NodeFieldSpec(
++      key: 'primary-port',
++      category: NodeReferenceCategory.network,
++      typeHint: 'int (0–65535)',
++      descZh: '本地主共享 UDP 端口（0 为随机自动；使用前置代理或强制 TCP 时不启用本地共享套接字）。',
++      descEn: 'Local primary UDP port (0 = auto; disabled behind a front proxy or forced TCP).',
++      snippet: 'primary-port: 9993',
++    ),
++    const NodeFieldSpec(
++      key: 'secondary-port',
++      category: NodeReferenceCategory.network,
++      typeHint: 'int (-1–65535)',
++      descZh: '第二个辅助 UDP 端口（0 为自动，-1 为关闭；固定端口不可与 primary-port 相同）。',
++      descEn: 'Secondary UDP port (0 = auto, -1 = disabled; must differ from primary-port).',
++      snippet: 'secondary-port: 29993',
++    ),
++    const NodeFieldSpec(
++      key: 'tcp-fallback-mode',
++      category: NodeReferenceCategory.network,
++      typeHint: 'auto | force | disable',
++      descZh: 'TCP 中继回退策略：auto 在 UDP 不通后回退 TCP；force 仅使用 TCP；disable 仅使用 UDP。',
++      descEn: 'TCP relay mode: auto falls back after UDP fails; force uses TCP only; disable uses UDP only.',
++      snippet: 'tcp-fallback-mode: auto',
++    ),
++    const NodeFieldSpec(
++      key: 'tcp-fallback-relay',
++      category: NodeReferenceCategory.network,
++      typeHint: 'host:port',
++      descZh: '自定义 ZeroTier TCP 中继地址（省略时使用内置中继；仅承载组网底层报文，访问公网仍需托管默认路由）。',
++      descEn: 'Custom ZeroTier TCP relay host:port (omit for built-in relay).',
++      snippet: 'tcp-fallback-relay: "relay.example.com:443"',
++    ),
++    const NodeFieldSpec(
++      key: 'low-bandwidth',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool = false',
++      descZh: '低带宽模式：在计费流量网络下减少后台控制面探测流量。',
++      descEn: 'Reduce background control traffic on metered links.',
++      snippet: 'low-bandwidth: true',
++    ),
++    const NodeFieldSpec(
++      key: 'encrypted-hello',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool = false',
++      descZh: '启用加密 HELLO 握手报文。',
++      descEn: 'Enable encrypted HELLO handshakes.',
++      snippet: 'encrypted-hello: true',
++    ),
++    const NodeFieldSpec(
++      key: 'planet',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'path',
++      descZh: '自定义受信二进制 planet 根文件路径（相对于内核数据目录；省略则使用官方公共根）。',
++      descEn: 'Core-relative path to a custom binary planet file (omit for public roots).',
++      snippet: 'planet: "zerotier/custom.planet"',
++    ),
++    const NodeFieldSpec(
++      key: 'orbit',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'list<{world, seed}>',
++      descZh: '添加自建 Moon 补充根节点：填写 16 位十六进制 world ID 与 10 位十六进制 seed 节点 ID。',
++      descEn: 'Attach Moon roots by 16-digit hex world ID and 10-digit hex seed node ID.',
++      snippet:
++          'orbit:\n'
++          '  - world: "000000a1b2c3d4e5"\n'
++          '    seed: "a1b2c3d4e5"',
++    ),
++    const NodeFieldSpec(
++      key: 'remote-trace-target',
++      category: NodeReferenceCategory.routing,
++      typeHint: '10-hex node ID',
++      descZh: '诊断追踪收集节点的 10 位十六进制节点 ID。',
++      descEn: '10-digit hex node ID of a remote trace collector.',
++      snippet: 'remote-trace-target: "b1c2d3e4f5"',
++    ),
++    const NodeFieldSpec(
++      key: 'remote-trace-level',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'int (0–30)',
++      descZh: '发往追踪节点的诊断级别（0 常规，10 详细，15 规则，20 调试，30 最高）。',
++      descEn: 'Diagnostic trace verbosity from 0 to 30.',
++      snippet: 'remote-trace-level: 0',
++    ),
++    ..._overlayStateDirField,
++    ..._commonDialerFields,
++  ],
++);
++
++final NodeProtocolSpec tailscaleProtocolSpec = NodeProtocolSpec(
++  kind: 'tailscale',
++  title: 'Tailscale',
++  icon: Icons.hub_outlined,
++  standardOnly: true,
++  isOverlay: true,
++  workflowZh: const [
++    '仅标准版支持。无需填写 auth-key 即可直接点击右上角保存！',
++    '在节点页面的「组网状态」点「连接」，再点「登录」在浏览器完成 Tailnet 授权（若开启了设备审批需在管理后台批准）。',
++    '连接成功后点击「添加分流规则」，将 Tailnet 地址段及已接收的子网路由一键指向此节点。',
++  ],
++  workflowEn: const [
++    'Standard build only. You can tap Save immediately with auth-key left blank!',
++    'In Network status, tap Connect and then Sign in to authorize in your browser (approve the device in admin console if required).',
++    'Once connected, tap Add routing rules to route Tailnet and subnet routes through TUN to this node.',
++  ],
++  buildStarter: ({required hostname, required zh}) => zh
++      ? 'name: Tailscale\n'
++            'type: tailscale\n'
++            '# 本机在管理后台显示的设备名\n'
++            'hostname: $hostname\n'
++            '# 可选：留空直接保存，随后在「组网状态」卡片中点击登录\n'
++            'auth-key: ""\n'
++            '# 接收其他设备发布的子网路由\n'
++            'accept-routes: true\n'
++            'udp: true\n'
++      : 'name: Tailscale\n'
++            'type: tailscale\n'
++            '# Device name shown in the Tailscale admin console\n'
++            'hostname: $hostname\n'
++            '# Optional: leave blank to sign in interactively from Network status\n'
++            'auth-key: ""\n'
++            '# Accept subnet routes advertised by peers\n'
++            'accept-routes: true\n'
++            'udp: true\n',
++  presets: [
++    NodePresetSpec(
++      id: 'ts-interactive',
++      titleZh: '网页交互授权登录（推荐）',
++      titleEn: 'Interactive Browser Sign-In (Recommended)',
++      summaryZh: '免填密钥直接保存，在状态卡片打开登录链接加入 Tailnet',
++      summaryEn: 'Save without an auth key and sign in via browser from the status card',
++      buildContent: ({required hostname, required zh}) =>
++          'name: Tailscale\n'
++          'type: tailscale\n'
++          'hostname: $hostname\n'
++          'auth-key: ""\n'
++          'accept-routes: true\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'ts-authkey-exit',
++      titleZh: 'Auth Key 免交互登录 + 远端出口节点',
++      titleEn: 'Unattended Auth Key + Exit Node',
++      summaryZh: '使用预授权密钥自动登录，并自动选用可用出口节点访问公网',
++      summaryEn: 'Sign in automatically with an auth key and route internet traffic via an exit node',
++      buildContent: ({required hostname, required zh}) =>
++          'name: Tailscale-Exit\n'
++          'type: tailscale\n'
++          'hostname: $hostname\n'
++          'auth-key: "tskey-auth-replace-me"\n'
++          'accept-routes: true\n'
++          'exit-node: "auto:any"\n'
++          'exit-node-allow-lan-access: true\n'
++          'udp: true\n',
++    ),
++    NodePresetSpec(
++      id: 'ts-headscale',
++      titleZh: '自建 Headscale 控制服务器',
++      titleEn: 'Self-Hosted Headscale Server',
++      summaryZh: '通过 control-url 接入自建 Headscale 协调端',
++      summaryEn: 'Connect to a self-hosted Headscale coordination server via control-url',
++      buildContent: ({required hostname, required zh}) =>
++          'name: Headscale\n'
++          'type: tailscale\n'
++          'hostname: $hostname\n'
++          'control-url: "https://headscale.example.com"\n'
++          'auth-key: ""\n'
++          'accept-routes: true\n'
++          'udp: true\n',
++    ),
++  ],
++  fields: [
++    const NodeFieldSpec(
++      key: 'hostname',
++      category: NodeReferenceCategory.basic,
++      typeHint: 'string',
++      descZh: '在 Tailscale / Headscale 管理控制台显示的本机设备名称。',
++      descEn:
++          'Device name displayed in the Tailscale or Headscale admin console.',
++      snippet: 'hostname: bettbox-device',
++    ),
++    const NodeFieldSpec(
++      key: 'auth-key',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'string',
++      descZh:
++          '可选预授权密钥（如 tskey-auth-...），用于无人值守登录；留空即可保存并通过「组网状态 -> 登录」完成浏览器授权。',
++      descEn: 'Optional pre-authentication key for unattended sign-in; leave empty for interactive browser login.',
++      snippet: 'auth-key: "tskey-auth-..."',
++    ),
++    const NodeFieldSpec(
++      key: 'control-url',
++      category: NodeReferenceCategory.network,
++      typeHint: 'URL',
++      descZh: '自建 Headscale 控制服务器完整 URL；使用官方托管 Tailscale 时请保持省略。',
++      descEn: 'Custom coordination server URL for Headscale (omit for hosted Tailscale).',
++      snippet: 'control-url: "https://headscale.example.com"',
++    ),
++    const NodeFieldSpec(
++      key: 'ephemeral',
++      category: NodeReferenceCategory.auth,
++      typeHint: 'bool = false',
++      descZh: '注册为临时设备，离线一段时间后由控制端自动清理注销。',
++      descEn: 'Register as an ephemeral node that is automatically removed after going offline.',
++      snippet: 'ephemeral: true',
++    ),
++    const NodeFieldSpec(
++      key: 'udp',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool = false',
++      descZh: '允许上层应用经由此 Tailscale 节点发送 UDP 流量。',
++      descEn: 'Allow applications to send UDP traffic through this Tailscale outbound.',
++      snippet: 'udp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'accept-routes',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool',
++      descZh: '接收子网路由器发布并经管理员批准的子网网段（开启后状态卡片中的「添加分流规则」可一并导入这些网段）。',
++      descEn: 'Accept subnet routes advertised by peers (included when tapping Add routing rules).',
++      snippet: 'accept-routes: true',
++    ),
++    const NodeFieldSpec(
++      key: 'exit-node',
++      category: NodeReferenceCategory.routing,
++      typeHint: '"auto:any" | IP | host',
++      descZh: '访问公网时使用的出口节点：可填 "auto:any" 自动选择，或填已批准出口节点的 Tailscale IP / 主机名。',
++      descEn: 'Exit node for internet traffic: "auto:any", or an approved peer Tailscale IP / hostname.',
++      snippet: 'exit-node: "auto:any"',
++    ),
++    const NodeFieldSpec(
++      key: 'exit-node-allow-lan-access',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'bool',
++      descZh:
++          '设置 Tailscale 出口节点的本地局域网访问偏好；在 Mihomo 中访问本机物理局域网建议同时配置本地网段走 DIRECT。',
++      descEn: 'Set Tailscale LAN-access preference while using an exit node (route local LAN CIDRs to DIRECT in Mihomo).',
++      snippet: 'exit-node-allow-lan-access: true',
++    ),
++    const NodeFieldSpec(
++      key: 'tailscale://DNS',
++      category: NodeReferenceCategory.routing,
++      typeHint: 'Mihomo DNS note',
++      autoManaged: true,
++      descZh: '如需在 Mihomo DNS 配置中查询 Tailnet MagicDNS 域名，可将对应域的解析器设为 tailscale://<节点名>（需与本节点最终名称一致）。',
++      descEn: 'To resolve MagicDNS names in Mihomo DNS, point nameserver-policy to tailscale://<NodeName>.',
++    ),
++    ..._overlayStateDirField,
++    ..._commonDialerFields,
++  ],
++);
++
++final List<NodeProtocolSpec> nodeProtocolSpecs = [
++  socksProtocolSpec,
++  easytierProtocolSpec,
++  zerotierProtocolSpec,
++  tailscaleProtocolSpec,
++];
++
++NodeProtocolSpec? nodeProtocolSpecOf(String? rawType) {
++  if (rawType == null) return null;
++  return switch (rawType.trim().toLowerCase()) {
++    'socks5' || 'socks' || 'socks5h' => socksProtocolSpec,
++    'easytier' => easytierProtocolSpec,
++    'zerotier' => zerotierProtocolSpec,
++    'tailscale' => tailscaleProtocolSpec,
++    _ => null,
++  };
++}
+diff --git a/lib/views/profiles/nodes.dart b/lib/views/profiles/nodes.dart
+index 1b8e779..098eb80 100644
+--- a/lib/views/profiles/nodes.dart
++++ b/lib/views/profiles/nodes.dart
+@@ -16,6 +16,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
+ import 'edit_node.dart';
++import 'node_reference_view.dart';
++import 'node_templates_data.dart';
+ 
+ final _plainScalar = RegExp(r'^[A-Za-z_./@][A-Za-z0-9_./@ -]*$');
+ const _reservedScalars = {'true', 'false', 'null', 'yes', 'no', 'on', 'off'};
+@@ -62,6 +64,44 @@ void showOverlayHelp(String kind) => unawaited(
+   globalState.showAdaptiveSheet(child: OverlayHelpDialog(kind: kind)),
+ );
+ 
++EditorPage buildNodeEditorPage(
++  BuildContext context, {
++  required String title,
++  required String content,
++  String? defaultContent,
++  List<Language> languages = const [Language.yaml],
++  bool allowSaveUnmodified = false,
++  NodeProtocolSpec? spec,
++  String? protocolType,
++  required Function(BuildContext context, String title, String content) onSave,
++}) {
++  final resolvedSpec = spec ?? nodeProtocolSpecOf(protocolType);
++  final texts = NodeReferenceTexts.of(context);
++  return EditorPage(
++    title: title,
++    content: content,
++    defaultContent: defaultContent,
++    languages: languages,
++    allowSaveUnmodified: allowSaveUnmodified,
++    onHelp: resolvedSpec != null && resolvedSpec.isOverlay
++        ? () => showOverlayHelp(resolvedSpec.kind)
++        : null,
++    referenceBuilder: resolvedSpec == null
++        ? null
++        : (_, onApplyEdit) => NodeConfigReferenceView(
++            spec: resolvedSpec,
++            onApplyEdit: onApplyEdit,
++          ),
++    editTabLabel: texts.editTab,
++    referenceTabLabel: texts.referenceTab,
++    toggleReferenceTooltip: texts.toggleReferenceTooltip,
++    onFieldInsertedMessage: texts.insertedTip,
++    onFieldExistsMessage: texts.fieldExistsTip,
++    onPresetAppliedMessage: texts.presetAppliedTip,
++    onSave: onSave,
++  );
++}
++
+ class OverlayHelpDialog extends StatelessWidget {
+   final String kind;
+ 
+@@ -179,7 +219,9 @@ Future<List<ProxyNode>?> showAddNodeSheet(BuildContext context) {
+ }
+ 
+ class AddNodeView extends StatelessWidget {
+-  const AddNodeView({super.key});
++  final bool? isStandardOverride;
++
++  const AddNodeView({super.key, this.isStandardOverride});
+ 
+   Future<List<ProxyNode>?> _parse(String text) async {
+     final res = await globalState.appController.safeRun(
+@@ -235,18 +277,21 @@ class AddNodeView extends StatelessWidget {
+     BuildContext context, {
+     String? title,
+     String content = '',
++    String? defaultContent,
+     List<Language> languages = const [],
+     bool allowSaveUnmodified = false,
+-    VoidCallback? onHelp,
++    NodeProtocolSpec? spec,
+   }) {
+     BaseNavigator.push(
+       context,
+-      EditorPage(
++      buildNodeEditorPage(
++        context,
+         title: title ?? appLocalizations.addNode,
+         content: content,
++        defaultContent: defaultContent,
+         languages: languages,
+         allowSaveUnmodified: allowSaveUnmodified,
+-        onHelp: onHelp,
++        spec: spec,
+         onSave: (editorContext, _, content) async {
+           final nodes = await _parse(content);
+           if (nodes == null) return;
+@@ -258,6 +303,32 @@ class AddNodeView extends StatelessWidget {
+     );
+   }
+ 
++  void _handleProtocolTemplate(BuildContext context, NodeProtocolSpec spec) {
++    final hostname = 'bettbox-${Platform.operatingSystem}';
++    final starter = spec.starterTemplate(
++      Localizations.localeOf(context),
++      hostname: hostname,
++    );
++    _handleManual(
++      context,
++      title: spec.title,
++      content: starter,
++      defaultContent: starter,
++      languages: const [Language.yaml],
++      allowSaveUnmodified: true,
++      spec: spec,
++    );
++  }
++
++  String _protocolSubtitle(NodeProtocolSpec spec, NodeReferenceTexts texts) =>
++      switch (spec.kind) {
++        'socks5' => texts.socksSubtitle,
++        'tailscale' => appLocalizations.tailscaleDesc,
++        'zerotier' => appLocalizations.zerotierDesc,
++        'easytier' => appLocalizations.easytierDesc,
++        _ => '',
++      };
++
+   Future<void> _handleWarp(BuildContext context) async {
+     final title = appLocalizations.registerWarp;
+     final terms = appLocalizations.cloudflareTerms;
+@@ -296,57 +367,6 @@ class AddNodeView extends StatelessWidget {
+     Navigator.of(context).pop([node]);
+   }
+ 
+-  List<(IconData, String, String, String, String)> get _overlayTemplates {
+-    final hostname = 'bettbox-${Platform.operatingSystem}';
+-    return [
+-      (
+-        Icons.hub_outlined,
+-        'tailscale',
+-        'Tailscale',
+-        appLocalizations.tailscaleDesc,
+-        'name: Tailscale\n'
+-            'type: tailscale\n'
+-            '# ${appLocalizations.overlayCommentHostname}\n'
+-            'hostname: $hostname\n'
+-            '# ${appLocalizations.overlayCommentTailscaleAuthKey}\n'
+-            'auth-key: ""\n'
+-            '# ${appLocalizations.overlayCommentTailscaleAcceptRoutes}\n'
+-            'accept-routes: true\n'
+-            'udp: true\n',
+-      ),
+-      (
+-        Icons.lan_outlined,
+-        'zerotier',
+-        'ZeroTier',
+-        appLocalizations.zerotierDesc,
+-        'name: ZeroTier\n'
+-            'type: zerotier\n'
+-            '# ${appLocalizations.overlayCommentZerotierNetwork}\n'
+-            'network: ""\n'
+-            'udp: true\n',
+-      ),
+-      (
+-        Icons.device_hub,
+-        'easytier',
+-        'EasyTier',
+-        appLocalizations.easytierDesc,
+-        'name: EasyTier\n'
+-            'type: easytier\n'
+-            '# ${appLocalizations.overlayCommentHostname}\n'
+-            'hostname: $hostname\n'
+-            '# ${appLocalizations.overlayCommentEasytierNetwork}\n'
+-            'network-name: ""\n'
+-            'network-secret: ""\n'
+-            '# ${appLocalizations.overlayCommentEasytierDhcp}\n'
+-            'dhcp: true\n'
+-            '# ${appLocalizations.overlayCommentEasytierPeers}\n'
+-            'peers:\n'
+-            '  - tcp://public.easytier.top:11010\n'
+-            'udp: true\n',
+-      ),
+-    ];
+-  }
+-
+   Widget _buildDivider(BuildContext context) {
+     final scheme = context.colorScheme;
+     return Divider(
+@@ -364,6 +384,12 @@ class AddNodeView extends StatelessWidget {
+   Widget build(BuildContext context) {
+     final scannable = system.isAndroid && !globalState.isAndroidTV;
+     final divider = _buildDivider(context);
++    final texts = NodeReferenceTexts.of(context);
++    final isStandard = isStandardOverride ?? AppIdentity.isStandard;
++    final availableSpecs = [
++      for (final spec in nodeProtocolSpecs)
++        if (!spec.standardOnly || isStandard) spec,
++    ];
+     return ListView(
+       padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+       children: [
+@@ -416,24 +442,15 @@ class AddNodeView extends StatelessWidget {
+                 subtitle: Text(appLocalizations.registerWarpDesc),
+                 onTap: () => _handleWarp(context),
+               ),
+-              if (AppIdentity.isStandard)
+-                for (final (icon, kind, title, desc, content)
+-                    in _overlayTemplates) ...[
+-                  divider,
+-                  ListItem(
+-                    leading: AppIcon(icon),
+-                    title: Text(title),
+-                    subtitle: Text(desc),
+-                    onTap: () => _handleManual(
+-                      context,
+-                      title: title,
+-                      content: content,
+-                      languages: const [Language.yaml],
+-                      allowSaveUnmodified: true,
+-                      onHelp: () => showOverlayHelp(kind),
+-                    ),
+-                  ),
+-                ],
++              for (final spec in availableSpecs) ...[
++                divider,
++                ListItem(
++                  leading: AppIcon(spec.icon),
++                  title: Text(spec.title),
++                  subtitle: Text(_protocolSubtitle(spec, texts)),
++                  onTap: () => _handleProtocolTemplate(context, spec),
++                ),
++              ],
+             ],
+           ),
+         ),
+diff --git a/test/views/profiles/node_templates_test.dart b/test/views/profiles/node_templates_test.dart
+new file mode 100644
+index 0000000..505b7be
+--- /dev/null
++++ b/test/views/profiles/node_templates_test.dart
+@@ -0,0 +1,274 @@
++import 'package:bett_box/common/common.dart';
++import 'package:bett_box/common/theme.dart';
++import 'package:bett_box/l10n/l10n.dart';
++import 'package:bett_box/models/models.dart';
++import 'package:bett_box/providers/app.dart';
++import 'package:bett_box/state.dart';
++import 'package:bett_box/views/profiles/node_reference_view.dart';
++import 'package:bett_box/views/profiles/node_templates_data.dart';
++import 'package:bett_box/views/profiles/nodes.dart';
++import 'package:code_forge/code_forge.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:material_ui/material_ui.dart';
++
++import '../../plugins/code_forge/support.dart';
++
++const _testDelegates = [
++  AppLocalizations.delegate,
++  ...GlobalMaterialLocalizations.delegates,
++];
++
++Widget _wrapWithApp(
++  Widget Function(BuildContext context) builder, {
++  Locale locale = const Locale('zh', 'CN'),
++  double width = 500,
++}) {
++  globalState.config = Config(themeProps: defaultThemeProps);
++  globalState.appState = AppState(
++    brightness: Brightness.light,
++    version: 0,
++    viewSize: Size(width, 800),
++    requests: FixedList(maxLength),
++    logs: FixedList(maxLogLength),
++    traffics: FixedList(30),
++    totalTraffic: Traffic(),
++    systemUiOverlayStyle: const SystemUiOverlayStyle(),
++  );
++  return ProviderScope(
++    overrides: [viewWidthProvider.overrideWithValue(width)],
++    child: MaterialApp(
++      locale: locale,
++      supportedLocales: AppLocalizations.delegate.supportedLocales,
++      localizationsDelegates: _testDelegates,
++      home: Builder(
++        builder: (context) {
++          globalState.measure = Measure.of(context, 1);
++          globalState.theme = CommonTheme.of(context, 1);
++          return builder(context);
++        },
++      ),
++    ),
++  );
++}
++
++void main() {
++  setUpAll(() async {
++    await AppLocalizations.load(const Locale('zh', 'CN'));
++    await initEditorNative();
++  });
++
++  group('Node protocol specs & harmonized templates', () {
++    test('catalog covers socks5, easytier, zerotier, and tailscale', () {
++      expect(nodeProtocolSpecs.map((spec) => spec.kind).toList(), [
++        'socks5',
++        'easytier',
++        'zerotier',
++        'tailscale',
++      ]);
++      expect(nodeProtocolSpecOf('SOCKS5')?.kind, 'socks5');
++      expect(nodeProtocolSpecOf('socks')?.kind, 'socks5');
++      expect(nodeProtocolSpecOf('socks5h')?.kind, 'socks5');
++      expect(nodeProtocolSpecOf('EasyTier')?.kind, 'easytier');
++      expect(nodeProtocolSpecOf('ZeroTier')?.kind, 'zerotier');
++      expect(nodeProtocolSpecOf('Tailscale')?.kind, 'tailscale');
++      expect(nodeProtocolSpecOf('vmess'), isNull);
++    });
++
++    test('starter templates never emit manual state-dir or dialer-proxy and localize cleanly', () {
++      for (final spec in nodeProtocolSpecs) {
++        for (final locale in const [Locale('zh', 'CN'), Locale('en')]) {
++          final starter = spec.starterTemplate(
++            locale,
++            hostname: 'bettbox-test',
++          );
++          expect(starter, contains('type: ${spec.kind}'));
++          expect(starter, isNot(contains('state-dir:')));
++          expect(starter, isNot(contains('dialer-proxy:')));
++        }
++        for (final field in spec.fields) {
++          if (!field.autoManaged && field.snippet != null) {
++            expect(field.snippet, contains('${field.key}:'));
++          }
++        }
++      }
++    });
++  });
++
++  group('AddNodeView WARP-tier protocol entries', () {
++    testWidgets(
++      'Standard build shows WARP, SOCKS, EasyTier, ZeroTier, Tailscale',
++      (tester) async {
++        tester.view.physicalSize = const Size(500, 1000);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        await tester.pumpWidget(
++          _wrapWithApp(
++            (_) => const Scaffold(body: AddNodeView(isStandardOverride: true)),
++            width: 500,
++          ),
++        );
++        await tester.pumpAndSettle();
++
++        expect(find.text('WARP'), findsOneWidget);
++        expect(find.text('SOCKS'), findsOneWidget);
++        expect(find.text('EasyTier'), findsOneWidget);
++        expect(find.text('ZeroTier'), findsOneWidget);
++        expect(find.text('Tailscale'), findsOneWidget);
++      },
++    );
++
++    testWidgets(
++      'Lite build keeps WARP and SOCKS while hiding overlay protocols',
++      (tester) async {
++        tester.view.physicalSize = const Size(500, 1000);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        await tester.pumpWidget(
++          _wrapWithApp(
++            (_) => const Scaffold(body: AddNodeView(isStandardOverride: false)),
++            locale: const Locale('en'),
++            width: 500,
++          ),
++        );
++        await tester.pumpAndSettle();
++
++        expect(find.text('WARP'), findsOneWidget);
++        expect(find.text('SOCKS'), findsOneWidget);
++        expect(find.text('EasyTier'), findsNothing);
++        expect(find.text('ZeroTier'), findsNothing);
++        expect(find.text('Tailscale'), findsNothing);
++      },
++    );
++  });
++
++  group('EditorPage + NodeConfigReferenceView integration', () {
++    testWidgets(
++      'wide viewport shows split editor and reference panel with toggle',
++      (tester) async {
++        tester.view.physicalSize = const Size(1100, 800);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        String? savedContent;
++        await tester.pumpWidget(
++          _wrapWithApp(
++            (context) => buildNodeEditorPage(
++              context,
++              title: 'SOCKS',
++              content: socksProtocolSpec.starterTemplate(
++                const Locale('en'),
++                hostname: 'bettbox-test',
++              ),
++              defaultContent: socksProtocolSpec.starterTemplate(
++                const Locale('en'),
++                hostname: 'bettbox-test',
++              ),
++              allowSaveUnmodified: true,
++              spec: socksProtocolSpec,
++              onSave: (_, _, text) => savedContent = text,
++            ),
++            locale: const Locale('en'),
++            width: 1100,
++          ),
++        );
++        await settle(tester);
++
++        expect(find.byType(CodeForge), findsOneWidget);
++        expect(find.byType(NodeConfigReferenceView), findsOneWidget);
++        expect(find.text('Quick Workflow'), findsOneWidget);
++
++        final toggleBtn = find.byTooltip('Toggle reference panel');
++        expect(toggleBtn, findsOneWidget);
++        await tester.tap(toggleBtn);
++        await tester.pump();
++        expect(find.byType(NodeConfigReferenceView), findsNothing);
++
++        await tester.tap(toggleBtn);
++        await tester.pump();
++        expect(find.byType(NodeConfigReferenceView), findsOneWidget);
++
++        await tester.tap(find.text('Use').first);
++        await settle(tester, 3);
++        await tester.tap(find.byIcon(Icons.save_sharp));
++        await tester.pump();
++
++        expect(savedContent, isNotNull);
++        expect(savedContent, contains('server: 203.0.113.10'));
++        expect(savedContent, contains('username: "my-user"'));
++
++        await tester.pumpWidget(const SizedBox.shrink());
++        await settle(tester, 2);
++      },
++    );
++
++    testWidgets(
++      'mobile viewport uses SegmentButtonGroup and inserts field snippet once',
++      (tester) async {
++        tester.view.physicalSize = const Size(420, 860);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        String? savedContent;
++        await tester.pumpWidget(
++          _wrapWithApp(
++            (context) => buildNodeEditorPage(
++              context,
++              title: 'Tailscale',
++              content: tailscaleProtocolSpec.starterTemplate(
++                const Locale('zh', 'CN'),
++                hostname: 'bettbox-mobile',
++              ),
++              defaultContent: tailscaleProtocolSpec.starterTemplate(
++                const Locale('zh', 'CN'),
++                hostname: 'bettbox-mobile',
++              ),
++              allowSaveUnmodified: true,
++              spec: tailscaleProtocolSpec,
++              onSave: (_, _, text) => savedContent = text,
++            ),
++            width: 420,
++          ),
++        );
++        await settle(tester);
++
++        expect(find.text('编辑配置'), findsOneWidget);
++        expect(find.text('配置参考'), findsOneWidget);
++
++        await tester.tap(find.text('配置参考'));
++        await tester.pumpAndSettle();
++
++        await tester.enterText(find.byType(TextField).first, 'exit-node');
++        await tester.pumpAndSettle();
++
++        final insertButtons = find.byTooltip('插入到编辑器');
++        expect(insertButtons, findsWidgets);
++        await tester.tap(insertButtons.first);
++        await settle(tester, 2);
++
++        await tester.tap(find.text('配置参考'));
++        await tester.pumpAndSettle();
++        await tester.tap(insertButtons.first);
++        await settle(tester, 2);
++
++        await tester.tap(find.byIcon(Icons.save_sharp));
++        await tester.pump();
++
++        expect(savedContent, isNotNull);
++        expect(
++          RegExp(
++            r'^exit-node:',
++            multiLine: true,
++          ).allMatches(savedContent!).length,
++          1,
++        );
++
++        await tester.pumpWidget(const SizedBox.shrink());
++        await settle(tester, 2);
++      },
++    );
++  });
++}
+-- 
+2.47.0.windows.2
+

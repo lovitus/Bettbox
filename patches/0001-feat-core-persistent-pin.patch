@@ -1,0 +1,1242 @@
+From 0a84da307b98db5bc2b41f39c678418e893e951e Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:56:07 +0800
+Subject: [PATCH] feat(core): add optional persistent pin with auto-unfix
+ threshold for url-test and fallback
+
+Port the four-commit series from MetaCubeX/mihomo#2627 onto Bettbox's
+vendored Clash.Meta tree with dedicated outboundgroup unit tests:
+- ca3a4ac8b5b9faa0c7077bac6790e9bbeda4934d
+- c4359c7f0003f14847107a8fbabe186a22897740
+- 67a90dd23331591b7e03ba1d36383bb7dbd9f178
+- 6b84cc05621547293f28bc751b518f763dc6a2da
+---
+ .../adapter/outboundgroup/fallback.go         | 253 ++++++++++++--
+ .../adapter/outboundgroup/groupbase.go        |   2 +-
+ .../adapter/outboundgroup/parser.go           |  56 ++--
+ .../outboundgroup/persistent_pin_test.go      | 313 +++++++++++++++++
+ .../adapter/outboundgroup/urltest.go          | 314 +++++++++++++++---
+ core/Clash.Meta/adapter/outboundgroup/util.go |  24 ++
+ core/Clash.Meta/docs/config.yaml              |   6 +
+ core/Clash.Meta/hub/route/groups.go           |   6 +-
+ 8 files changed, 879 insertions(+), 95 deletions(-)
+ create mode 100644 core/Clash.Meta/adapter/outboundgroup/persistent_pin_test.go
+
+diff --git a/core/Clash.Meta/adapter/outboundgroup/fallback.go b/core/Clash.Meta/adapter/outboundgroup/fallback.go
+index 98aaf20a..078df740 100644
+--- a/core/Clash.Meta/adapter/outboundgroup/fallback.go
++++ b/core/Clash.Meta/adapter/outboundgroup/fallback.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/callback"
+@@ -11,16 +12,26 @@ import (
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ type FallbackOption struct{}
+ 
+ type Fallback struct {
+ 	*GroupBase
+-	disableUDP     bool
+-	testUrl        string
+-	selected       string
+-	expectedStatus string
++	stateMux              sync.RWMutex
++	disableUDP            bool
++	testUrl               string
++	selected              string
++	expectedStatus        string
++	persistentPin         bool
++	pinWarnInterval       time.Duration
++	pinAutoUnfixThreshold int
++	pinAutoUnfixCount     int
++	pinAutoUnfixLastTest  time.Time
++	lastPinWarnAt         time.Time
++	lastPinWarnFor        string
++	lastPinWarnMsg        string
+ }
+ 
+ func (f *Fallback) Now() string {
+@@ -84,15 +95,18 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+ 		all = append(all, proxy.Name())
+ 	}
+ 	return json.Marshal(map[string]any{
+-		"type":           f.Type().String(),
+-		"now":            f.Now(),
+-		"all":            all,
+-		"testUrl":        f.testUrl,
+-		"expectedStatus": f.expectedStatus,
+-		"fixed":          f.selected,
+-		"hidden":         f.Hidden(),
+-		"icon":           f.Icon(),
+-		"emptyFallback":  f.EmptyFallback().Name(),
++		"type":                            f.Type().String(),
++		"now":                             f.Now(),
++		"all":                             all,
++		"testUrl":                         f.testUrl,
++		"expectedStatus":                  f.expectedStatus,
++		"fixed":                           f.getSelected(),
++		"persistentPin":                   f.persistentPin,
++		"pinUnhealthyLogInterval":         int(f.pinWarnInterval / time.Second),
++		"persistentPinAutoUnfixThreshold": f.pinAutoUnfixThreshold,
++		"hidden":                          f.Hidden(),
++		"icon":                            f.Icon(),
++		"emptyFallback":                   f.EmptyFallback().Name(),
+ 	})
+ }
+ 
+@@ -104,19 +118,39 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+ 
+ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
+ 	proxies := f.GetProxies(touch)
+-	for _, proxy := range proxies {
+-		if len(f.selected) == 0 {
+-			if proxy.AliveForTestUrl(f.testUrl) {
+-				return proxy
++	selected := f.getSelected()
++
++	if len(selected) != 0 {
++		foundSelected := false
++		for _, proxy := range proxies {
++			if proxy.Name() != selected {
++				continue
+ 			}
+-		} else {
+-			if proxy.Name() == f.selected {
+-				if proxy.AliveForTestUrl(f.testUrl) {
+-					return proxy
+-				} else {
+-					f.selected = ""
++			foundSelected = true
++			if f.persistentPin {
++				if f.observePersistentPinnedResult(selected, proxy, proxies) {
++					break
++				}
++				if !proxy.AliveForTestUrl(f.testUrl) {
++					f.warnPersistentPinnedProxy(selected, "unhealthy")
+ 				}
++				return proxy
++			}
++			if proxy.AliveForTestUrl(f.testUrl) {
++				return proxy
+ 			}
++			f.clearSelectedIf(selected)
++			break
++		}
++		if f.persistentPin && !foundSelected {
++			f.clearSelectedIf(selected)
++			f.warnPersistentPinnedProxy(selected, "missing")
++		}
++	}
++
++	for _, proxy := range proxies {
++		if proxy.AliveForTestUrl(f.testUrl) {
++			return proxy
+ 		}
+ 	}
+ 
+@@ -136,7 +170,7 @@ func (f *Fallback) Set(name string) error {
+ 		return errors.New("proxy not exist")
+ 	}
+ 
+-	f.selected = name
++	f.setSelected(name)
+ 	if !p.AliveForTestUrl(f.testUrl) {
+ 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
+ 		defer cancel()
+@@ -148,7 +182,160 @@ func (f *Fallback) Set(name string) error {
+ }
+ 
+ func (f *Fallback) ForceSet(name string) {
++	f.setSelected(name)
++}
++
++func (f *Fallback) PersistentPin() bool {
++	return f.persistentPin
++}
++
++func (f *Fallback) getSelected() string {
++	f.stateMux.RLock()
++	defer f.stateMux.RUnlock()
++
++	return f.selected
++}
++
++func (f *Fallback) setSelected(name string) {
++	f.stateMux.Lock()
+ 	f.selected = name
++	f.resetPersistentPinStateLocked()
++	f.stateMux.Unlock()
++}
++
++func (f *Fallback) clearSelectedIf(selected string) {
++	f.stateMux.Lock()
++	if f.selected == selected {
++		f.selected = ""
++		f.resetPersistentPinStateLocked()
++	}
++	f.stateMux.Unlock()
++}
++
++func (f *Fallback) resetPersistentPinStateLocked() {
++	f.pinAutoUnfixCount = 0
++	f.pinAutoUnfixLastTest = time.Time{}
++	f.lastPinWarnAt = time.Time{}
++	f.lastPinWarnFor = ""
++	f.lastPinWarnMsg = ""
++}
++
++func (f *Fallback) observePersistentPinnedResult(selected string, pinned C.Proxy, proxies []C.Proxy) bool {
++	history, ok := proxyTestHistory(pinned, f.testUrl)
++	if !ok {
++		return false
++	}
++	lastRecord := history[len(history)-1]
++	lastTestAt := lastRecord.Time
++	lastHealthy := lastRecord.Delay != 0
++	hasOtherAlive := false
++	if !lastHealthy {
++		for _, proxy := range proxies {
++			if proxy.Name() == selected {
++				continue
++			}
++			if proxy.AliveForTestUrl(f.testUrl) {
++				hasOtherAlive = true
++				break
++			}
++		}
++	}
++
++	threshold := f.pinAutoUnfixThreshold
++	if threshold <= 0 {
++		threshold = defaultPersistentPinAutoUnfixThreshold
++	}
++
++	autoUnfixed := false
++	reachedCount := 0
++	resetByHealthy := false
++	resetReason := ""
++	resetFrom := 0
++
++	f.stateMux.Lock()
++	if f.selected != selected || !lastTestAt.After(f.pinAutoUnfixLastTest) {
++		f.stateMux.Unlock()
++		return false
++	}
++
++	for _, record := range history {
++		if record.Time.After(f.pinAutoUnfixLastTest) && record.Delay != 0 {
++			resetByHealthy = true
++			break
++		}
++	}
++	f.pinAutoUnfixLastTest = lastTestAt
++	if resetByHealthy {
++		if f.pinAutoUnfixCount > 0 {
++			resetReason = "pinned proxy has successful test records"
++			resetFrom = f.pinAutoUnfixCount
++		}
++		f.pinAutoUnfixCount = 0
++	}
++	if lastHealthy {
++		if f.pinAutoUnfixCount > 0 {
++			resetReason = "pinned proxy recovered"
++			resetFrom = f.pinAutoUnfixCount
++		}
++		f.pinAutoUnfixCount = 0
++	} else if hasOtherAlive {
++		f.pinAutoUnfixCount++
++		if f.pinAutoUnfixCount >= threshold {
++			reachedCount = f.pinAutoUnfixCount
++			f.selected = ""
++			f.resetPersistentPinStateLocked()
++			autoUnfixed = true
++		}
++	} else {
++		if f.pinAutoUnfixCount > 0 {
++			resetReason = "no alternative alive proxies in group"
++			resetFrom = f.pinAutoUnfixCount
++		}
++		f.pinAutoUnfixCount = 0
++	}
++	f.stateMux.Unlock()
++
++	if resetReason != "" {
++		log.Warnln("group [%s] reset persistent pin auto-unfix counter for proxy [%s] from %d to 0 (%s)", f.Name(), selected, resetFrom, resetReason)
++	}
++	if autoUnfixed {
++		log.Warnln("group [%s] auto-unfixed persistent pin on proxy [%s] after %d consecutive unhealthy checks with alternative alive proxies", f.Name(), selected, reachedCount)
++	}
++	return autoUnfixed
++}
++
++func (f *Fallback) warnPersistentPinnedProxy(selected, reason string) {
++	interval := f.pinWarnInterval
++	if interval <= 0 {
++		interval = 10 * time.Second
++	}
++
++	shouldLog := false
++	counter := 0
++	threshold := f.pinAutoUnfixThreshold
++	if threshold <= 0 {
++		threshold = defaultPersistentPinAutoUnfixThreshold
++	}
++	f.stateMux.Lock()
++	now := time.Now()
++	if f.lastPinWarnFor != selected || f.lastPinWarnMsg != reason || now.Sub(f.lastPinWarnAt) >= interval {
++		f.lastPinWarnFor = selected
++		f.lastPinWarnMsg = reason
++		f.lastPinWarnAt = now
++		shouldLog = true
++	}
++	counter = f.pinAutoUnfixCount
++	f.stateMux.Unlock()
++	if !shouldLog {
++		return
++	}
++
++	switch reason {
++	case "missing":
++		log.Warnln("group [%s] cleared persistent pin because proxy [%s] no longer exists in current members", f.Name(), selected)
++	default:
++		log.Warnln("group [%s] keeps persistent pin on unhealthy proxy [%s]; traffic remains pinned until manual unfix (auto-unfix counter %d/%d)", f.Name(), selected, counter, threshold)
++	}
+ }
+ 
+ func (f *Fallback) Providers() []P.ProxyProvider {
+@@ -160,6 +347,15 @@ func (f *Fallback) Proxies() []C.Proxy {
+ }
+ 
+ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {
++	pinWarnInterval := 10 * time.Second
++	if option.PinUnhealthyLogInterval > 0 {
++		pinWarnInterval = time.Duration(option.PinUnhealthyLogInterval) * time.Second
++	}
++	pinAutoUnfixThreshold := defaultPersistentPinAutoUnfixThreshold
++	if option.PersistentPinAutoUnfixThreshold > 0 {
++		pinAutoUnfixThreshold = option.PersistentPinAutoUnfixThreshold
++	}
++
+ 	return &Fallback{
+ 		GroupBase: NewGroupBase(GroupBaseOption{
+ 			Name:           option.Name,
+@@ -174,8 +370,11 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
+ 			EmptyFallback:  emptyFallback,
+ 			Providers:      providers,
+ 		}),
+-		disableUDP:     option.DisableUDP,
+-		testUrl:        option.URL,
+-		expectedStatus: option.ExpectedStatus,
++		disableUDP:            option.DisableUDP,
++		testUrl:               option.URL,
++		expectedStatus:        option.ExpectedStatus,
++		persistentPin:         option.PersistentPin,
++		pinWarnInterval:       pinWarnInterval,
++		pinAutoUnfixThreshold: pinAutoUnfixThreshold,
+ 	}, nil
+ }
+diff --git a/core/Clash.Meta/adapter/outboundgroup/groupbase.go b/core/Clash.Meta/adapter/outboundgroup/groupbase.go
+index c0b48d5f..432abdab 100644
+--- a/core/Clash.Meta/adapter/outboundgroup/groupbase.go
++++ b/core/Clash.Meta/adapter/outboundgroup/groupbase.go
+@@ -244,7 +244,7 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
+ 		wg.Add(1)
+ 		go func() {
+ 			delay, err := proxy.URLTest(ctx, url, expectedStatus)
+-			if err == nil {
++			if err == nil && proxy.AliveForTestUrl(url) {
+ 				lock.Lock()
+ 				mp[proxy.Name()] = delay
+ 				lock.Unlock()
+diff --git a/core/Clash.Meta/adapter/outboundgroup/parser.go b/core/Clash.Meta/adapter/outboundgroup/parser.go
+index 353f4a52..19d139ee 100644
+--- a/core/Clash.Meta/adapter/outboundgroup/parser.go
++++ b/core/Clash.Meta/adapter/outboundgroup/parser.go
+@@ -20,27 +20,35 @@ var (
+ 	errDuplicateProvider = errors.New("duplicate provider name")
+ )
+ 
++const (
++	defaultPinUnhealthyLogIntervalSeconds  = 10
++	defaultPersistentPinAutoUnfixThreshold = 10
++)
++
+ type GroupCommonOption struct {
+-	Name                string   `group:"name"`
+-	Type                string   `group:"type"`
+-	Proxies             []string `group:"proxies,omitempty"`
+-	Use                 []string `group:"use,omitempty"`
+-	URL                 string   `group:"url,omitempty"`
+-	Interval            int      `group:"interval,omitempty"`
+-	TestTimeout         int      `group:"timeout,omitempty"`
+-	MaxFailedTimes      int      `group:"max-failed-times,omitempty"`
+-	EmptyFallback       string   `group:"empty-fallback,omitempty"`
+-	Lazy                bool     `group:"lazy,omitempty"`
+-	DisableUDP          bool     `group:"disable-udp,omitempty"`
+-	Filter              string   `group:"filter,omitempty"`
+-	ExcludeFilter       string   `group:"exclude-filter,omitempty"`
+-	ExcludeType         string   `group:"exclude-type,omitempty"`
+-	ExpectedStatus      string   `group:"expected-status,omitempty"`
+-	IncludeAll          bool     `group:"include-all,omitempty"`
+-	IncludeAllProxies   bool     `group:"include-all-proxies,omitempty"`
+-	IncludeAllProviders bool     `group:"include-all-providers,omitempty"`
+-	Hidden              bool     `group:"hidden,omitempty"`
+-	Icon                string   `group:"icon,omitempty"`
++	Name                            string   `group:"name"`
++	Type                            string   `group:"type"`
++	Proxies                         []string `group:"proxies,omitempty"`
++	Use                             []string `group:"use,omitempty"`
++	URL                             string   `group:"url,omitempty"`
++	Interval                        int      `group:"interval,omitempty"`
++	TestTimeout                     int      `group:"timeout,omitempty"`
++	MaxFailedTimes                  int      `group:"max-failed-times,omitempty"`
++	EmptyFallback                   string   `group:"empty-fallback,omitempty"`
++	Lazy                            bool     `group:"lazy,omitempty"`
++	DisableUDP                      bool     `group:"disable-udp,omitempty"`
++	Filter                          string   `group:"filter,omitempty"`
++	ExcludeFilter                   string   `group:"exclude-filter,omitempty"`
++	ExcludeType                     string   `group:"exclude-type,omitempty"`
++	ExpectedStatus                  string   `group:"expected-status,omitempty"`
++	PersistentPin                   bool     `group:"persistent-pin,omitempty"`
++	PinUnhealthyLogInterval         int      `group:"pin-unhealthy-log-interval,omitempty"`
++	PersistentPinAutoUnfixThreshold int      `group:"persistent-pin-auto-unfix-threshold,omitempty"`
++	IncludeAll                      bool     `group:"include-all,omitempty"`
++	IncludeAllProxies               bool     `group:"include-all-proxies,omitempty"`
++	IncludeAllProviders             bool     `group:"include-all-providers,omitempty"`
++	Hidden                          bool     `group:"hidden,omitempty"`
++	Icon                            string   `group:"icon,omitempty"`
+ }
+ 
+ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string) (ProxyGroup, error) {
+@@ -68,6 +76,14 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 	}
+ 
+ 	groupName := groupOption.Name
++	if groupOption.PinUnhealthyLogInterval < 0 {
++		log.Warnln("group [%s] has invalid pin-unhealthy-log-interval=%d, fallback to default 10s", groupName, groupOption.PinUnhealthyLogInterval)
++		groupOption.PinUnhealthyLogInterval = defaultPinUnhealthyLogIntervalSeconds
++	}
++	if _, ok := config["persistent-pin-auto-unfix-threshold"]; ok && groupOption.PersistentPinAutoUnfixThreshold <= 0 {
++		log.Warnln("group [%s] has invalid persistent-pin-auto-unfix-threshold=%d, fallback to default %d", groupName, groupOption.PersistentPinAutoUnfixThreshold, defaultPersistentPinAutoUnfixThreshold)
++		groupOption.PersistentPinAutoUnfixThreshold = defaultPersistentPinAutoUnfixThreshold
++	}
+ 
+ 	if groupOption.EmptyFallback == "" {
+ 		groupOption.EmptyFallback = "COMPATIBLE"
+diff --git a/core/Clash.Meta/adapter/outboundgroup/persistent_pin_test.go b/core/Clash.Meta/adapter/outboundgroup/persistent_pin_test.go
+new file mode 100644
+index 00000000..594f06a9
+--- /dev/null
++++ b/core/Clash.Meta/adapter/outboundgroup/persistent_pin_test.go
+@@ -0,0 +1,313 @@
++package outboundgroup
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/stretchr/testify/require"
++)
++
++type dynamicFakeProvider struct {
++	P.ProxyProvider
++	mu      sync.Mutex
++	proxies []C.Proxy
++	version uint32
++}
++
++func (p *dynamicFakeProvider) Name() string               { return "dyn" }
++func (p *dynamicFakeProvider) VehicleType() P.VehicleType { return P.File }
++func (p *dynamicFakeProvider) Touch()                     {}
++func (p *dynamicFakeProvider) HealthCheckURL() string     { return "" }
++func (p *dynamicFakeProvider) RegisterHealthCheckTask(string, utils.IntRanges[uint16], string, uint) {
++}
++
++func (p *dynamicFakeProvider) Proxies() []C.Proxy {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	out := make([]C.Proxy, len(p.proxies))
++	copy(out, p.proxies)
++	return out
++}
++
++func (p *dynamicFakeProvider) Version() uint32 {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.version
++}
++
++func (p *dynamicFakeProvider) SetProxies(proxies []C.Proxy) {
++	p.mu.Lock()
++	p.proxies = proxies
++	p.version++
++	p.mu.Unlock()
++}
++
++func TestURLTestAvoidsTimeoutFirstMemberWhenAliveMemberExists(t *testing.T) {
++	var failProbe atomic.Bool
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		if failProbe.Load() {
++			w.WriteHeader(http.StatusServiceUnavailable)
++			return
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++
++	expected204, err := utils.NewUnsignedRanges[uint16]("204")
++	require.NoError(t, err)
++
++	first, second := urlTestProxy("first"), urlTestProxy("second")
++	groupAny, err := ParseProxyGroup(
++		map[string]any{
++			"name":            "auto",
++			"type":            "url-test",
++			"proxies":         []string{"first", "second"},
++			"url":             server.URL,
++			"expected-status": "204",
++		},
++		map[string]C.Proxy{
++			"COMPATIBLE": urlTestProxy("COMPATIBLE"),
++			"first":      first,
++			"second":     second,
++		},
++		map[string]P.ProxyProvider{},
++		nil,
++		nil,
++	)
++	require.NoError(t, err)
++	group := groupAny.(*URLTest)
++
++	failProbe.Store(true)
++	_, err = first.URLTest(context.Background(), server.URL, expected204)
++	require.NoError(t, err)
++	require.False(t, first.AliveForTestUrl(server.URL))
++
++	failProbe.Store(false)
++	_, err = second.URLTest(context.Background(), server.URL, expected204)
++	require.NoError(t, err)
++	require.True(t, second.AliveForTestUrl(server.URL))
++
++	group.fastSingle.Reset()
++	require.Equal(t, "second", group.Now())
++}
++
++func TestPersistentPinKeepsUnhealthySelectionUntilThresholdAndRecovers(t *testing.T) {
++	var failProbe atomic.Bool
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		if failProbe.Load() {
++			w.WriteHeader(http.StatusServiceUnavailable)
++			return
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++
++	expected204, err := utils.NewUnsignedRanges[uint16]("204")
++	require.NoError(t, err)
++
++	for _, groupType := range []string{"fallback", "url-test"} {
++		t.Run(groupType, func(t *testing.T) {
++			pinned, backup := urlTestProxy("pinned"), urlTestProxy("backup")
++			rawGroup, err := ParseProxyGroup(
++				map[string]any{
++					"name":                                "grp-" + groupType,
++					"type":                                groupType,
++					"proxies":                             []string{"backup", "pinned"},
++					"url":                                 server.URL,
++					"expected-status":                     "204",
++					"persistent-pin":                      true,
++					"pin-unhealthy-log-interval":          5,
++					"persistent-pin-auto-unfix-threshold": 3,
++				},
++				map[string]C.Proxy{
++					"COMPATIBLE": urlTestProxy("COMPATIBLE"),
++					"pinned":     pinned,
++					"backup":     backup,
++				},
++				map[string]P.ProxyProvider{},
++				nil,
++				nil,
++			)
++			require.NoError(t, err)
++
++			pinAware, ok := rawGroup.(PersistentPinAware)
++			require.True(t, ok)
++			require.True(t, pinAware.PersistentPin())
++
++			selectable := rawGroup.(SelectAble)
++			require.NoError(t, selectable.Set("pinned"))
++
++			var encoded map[string]any
++			rawBytes, err := json.Marshal(rawGroup)
++			require.NoError(t, err)
++			require.NoError(t, json.Unmarshal(rawBytes, &encoded))
++			require.Equal(t, true, encoded["persistentPin"])
++			require.Equal(t, float64(5), encoded["pinUnhealthyLogInterval"])
++			require.Equal(t, float64(3), encoded["persistentPinAutoUnfixThreshold"])
++			require.Equal(t, "pinned", encoded["fixed"])
++
++			failProbe.Store(false)
++			_, err = backup.URLTest(context.Background(), server.URL, expected204)
++			require.NoError(t, err)
++
++			// 2 consecutive failures (< threshold 3) must keep "pinned"
++			failProbe.Store(true)
++			for i := 0; i < 2; i++ {
++				time.Sleep(2 * time.Millisecond)
++				_, err = pinned.URLTest(context.Background(), server.URL, expected204)
++				require.NoError(t, err)
++				require.False(t, pinned.AliveForTestUrl(server.URL))
++				if u, ok := rawGroup.(*URLTest); ok {
++					u.fastSingle.Reset()
++				}
++				require.Equal(t, "pinned", rawGroup.Now())
++			}
++
++			// Recovery resets counter to 0
++			failProbe.Store(false)
++			time.Sleep(2 * time.Millisecond)
++			_, err = pinned.URLTest(context.Background(), server.URL, expected204)
++			require.NoError(t, err)
++			require.True(t, pinned.AliveForTestUrl(server.URL))
++			if u, ok := rawGroup.(*URLTest); ok {
++				u.fastSingle.Reset()
++			}
++			require.Equal(t, "pinned", rawGroup.Now())
++
++			// 3 consecutive failures (>= threshold 3) auto-unfixes to "backup"
++			failProbe.Store(true)
++			for i := 0; i < 3; i++ {
++				time.Sleep(2 * time.Millisecond)
++				_, err = pinned.URLTest(context.Background(), server.URL, expected204)
++				require.NoError(t, err)
++				require.False(t, pinned.AliveForTestUrl(server.URL))
++				if u, ok := rawGroup.(*URLTest); ok {
++					u.fastSingle.Reset()
++				}
++				if i < 2 {
++					require.Equal(t, "pinned", rawGroup.Now())
++				} else {
++					require.Equal(t, "backup", rawGroup.Now())
++				}
++			}
++
++			rawBytes, err = json.Marshal(rawGroup)
++			require.NoError(t, err)
++			require.NoError(t, json.Unmarshal(rawBytes, &encoded))
++			require.Equal(t, "", encoded["fixed"])
++		})
++	}
++}
++
++func TestPersistentPinDoesNotAutoUnfixWhenNoAlternativeAlive(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusServiceUnavailable)
++	}))
++	defer server.Close()
++
++	expected204, err := utils.NewUnsignedRanges[uint16]("204")
++	require.NoError(t, err)
++
++	for _, groupType := range []string{"fallback", "url-test"} {
++		t.Run(groupType, func(t *testing.T) {
++			pinned, backup := urlTestProxy("pinned"), urlTestProxy("backup")
++			rawGroup, err := ParseProxyGroup(
++				map[string]any{
++					"name":                                "all-dead-" + groupType,
++					"type":                                groupType,
++					"proxies":                             []string{"backup", "pinned"},
++					"url":                                 server.URL,
++					"expected-status":                     "204",
++					"persistent-pin":                      true,
++					"persistent-pin-auto-unfix-threshold": 2,
++				},
++				map[string]C.Proxy{
++					"COMPATIBLE": urlTestProxy("COMPATIBLE"),
++					"pinned":     pinned,
++					"backup":     backup,
++				},
++				map[string]P.ProxyProvider{},
++				nil,
++				nil,
++			)
++			require.NoError(t, err)
++			require.NoError(t, rawGroup.(SelectAble).Set("pinned"))
++
++			_, err = backup.URLTest(context.Background(), server.URL, expected204)
++			require.NoError(t, err)
++			require.False(t, backup.AliveForTestUrl(server.URL))
++
++			for i := 0; i < 3; i++ {
++				time.Sleep(2 * time.Millisecond)
++				_, err = pinned.URLTest(context.Background(), server.URL, expected204)
++				require.NoError(t, err)
++				if u, ok := rawGroup.(*URLTest); ok {
++					u.fastSingle.Reset()
++				}
++				require.Equal(t, "pinned", rawGroup.Now())
++			}
++
++			var encoded map[string]any
++			rawBytes, err := json.Marshal(rawGroup)
++			require.NoError(t, err)
++			require.NoError(t, json.Unmarshal(rawBytes, &encoded))
++			require.Equal(t, "pinned", encoded["fixed"])
++		})
++	}
++}
++
++func TestPersistentPinClearsWhenPinnedMemberRemovedFromProvider(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	}))
++	defer server.Close()
++
++	for _, groupType := range []string{"fallback", "url-test"} {
++		t.Run(groupType, func(t *testing.T) {
++			pinned, backup := urlTestProxy("pinned"), urlTestProxy("backup")
++			dyn := &dynamicFakeProvider{proxies: []C.Proxy{backup, pinned}, version: 1}
++
++			rawGroup, err := ParseProxyGroup(
++				map[string]any{
++					"name":           "dyn-" + groupType,
++					"type":           groupType,
++					"use":            []string{"dyn"},
++					"url":            server.URL,
++					"persistent-pin": true,
++				},
++				map[string]C.Proxy{
++					"COMPATIBLE": urlTestProxy("COMPATIBLE"),
++				},
++				map[string]P.ProxyProvider{
++					"dyn": dyn,
++				},
++				nil,
++				nil,
++			)
++			require.NoError(t, err)
++			require.NoError(t, rawGroup.(SelectAble).Set("pinned"))
++			require.Equal(t, "pinned", rawGroup.Now())
++
++			dyn.SetProxies([]C.Proxy{backup})
++			if u, ok := rawGroup.(*URLTest); ok {
++				u.fastSingle.Reset()
++			}
++			require.Equal(t, "backup", rawGroup.Now())
++
++			var encoded map[string]any
++			rawBytes, err := json.Marshal(rawGroup)
++			require.NoError(t, err)
++			require.NoError(t, json.Unmarshal(rawBytes, &encoded))
++			require.Equal(t, "", encoded["fixed"])
++		})
++	}
++}
+diff --git a/core/Clash.Meta/adapter/outboundgroup/urltest.go b/core/Clash.Meta/adapter/outboundgroup/urltest.go
+index de6319fb..032c7bc0 100644
+--- a/core/Clash.Meta/adapter/outboundgroup/urltest.go
++++ b/core/Clash.Meta/adapter/outboundgroup/urltest.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/callback"
+@@ -12,6 +13,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ type URLTestOption struct {
+@@ -20,13 +22,22 @@ type URLTestOption struct {
+ 
+ type URLTest struct {
+ 	*GroupBase
+-	selected       string
+-	testUrl        string
+-	expectedStatus string
+-	tolerance      uint16
+-	disableUDP     bool
+-	fastNode       C.Proxy
+-	fastSingle     *singledo.Single[C.Proxy]
++	stateMux              sync.RWMutex
++	selected              string
++	testUrl               string
++	expectedStatus        string
++	tolerance             uint16
++	disableUDP            bool
++	persistentPin         bool
++	pinWarnInterval       time.Duration
++	pinAutoUnfixThreshold int
++	pinAutoUnfixCount     int
++	pinAutoUnfixLastTest  time.Time
++	lastPinWarnAt         time.Time
++	lastPinWarnFor        string
++	lastPinWarnMsg        string
++	fastNode              C.Proxy
++	fastSingle            *singledo.Single[C.Proxy]
+ }
+ 
+ func (u *URLTest) Now() string {
+@@ -49,7 +60,7 @@ func (u *URLTest) Set(name string) error {
+ }
+ 
+ func (u *URLTest) ForceSet(name string) {
+-	u.selected = name
++	u.setSelected(name)
+ 	u.fastSingle.Reset()
+ }
+ 
+@@ -104,25 +115,48 @@ func (u *URLTest) fast(touch bool) C.Proxy {
+ 	u.forgetUnmeasuredPick()
+ 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
+ 		proxies := u.GetProxies(touch)
+-		if u.selected != "" {
++		selected, fastNode := u.snapshotState()
++
++		if selected != "" {
++			foundSelected := false
+ 			for _, proxy := range proxies {
+-				if !proxy.AliveForTestUrl(u.testUrl) {
+-					continue
+-				}
+-				if proxy.Name() == u.selected {
+-					u.fastNode = proxy
++				if proxy.Name() == selected {
++					foundSelected = true
++					if u.persistentPin {
++						if u.observePersistentPinnedResult(selected, proxy, proxies) {
++							break
++						}
++						if !proxy.AliveForTestUrl(u.testUrl) {
++							u.warnPersistentPinnedProxy(selected, "unhealthy")
++						}
++						u.setFastNode(proxy)
++						return proxy, nil
++					}
++					if !proxy.AliveForTestUrl(u.testUrl) {
++						continue
++					}
++					u.setFastNode(proxy)
+ 					return proxy, nil
+ 				}
+ 			}
++			if u.persistentPin && !foundSelected {
++				u.clearSelectedIf(selected)
++				u.warnPersistentPinnedProxy(selected, "missing")
++			}
+ 		}
+ 
+-		fast := proxies[0]
+-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
+-		fastNotExist := true
++		var (
++			fast         C.Proxy
++			fastDelay    uint16
++			hasAliveFast bool
++			fastNotExist = true
++			fallback     = proxies[0]
++		)
+ 
+-		for _, proxy := range proxies[1:] {
+-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
++		for _, proxy := range proxies {
++			if fastNotExist && fastNode != nil && proxy.Name() == fastNode.Name() {
+ 				fastNotExist = false
++				fallback = proxy
+ 			}
+ 
+ 			if !proxy.AliveForTestUrl(u.testUrl) {
+@@ -130,21 +164,26 @@ func (u *URLTest) fast(touch bool) C.Proxy {
+ 			}
+ 
+ 			delay := proxy.LastDelayForTestUrl(u.testUrl)
+-			if delay < minDelay {
++			if !hasAliveFast || delay < fastDelay {
+ 				fast = proxy
+-				minDelay = delay
++				fastDelay = delay
++				hasAliveFast = true
+ 			}
+-
+ 		}
+-		if keep := u.keepDeadFastNode(proxies, fast); keep != nil {
+-			u.fastNode = keep
+-			return keep, nil
+-		}
+-		// tolerance
+-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+-			u.fastNode = fast
++
++		// Do not fall back to timeout nodes when at least one alive node exists.
++		if hasAliveFast {
++			// tolerance
++			if fastNode == nil || fastNotExist || !fastNode.AliveForTestUrl(u.testUrl) || fastNode.LastDelayForTestUrl(u.testUrl) > fastDelay+u.tolerance {
++				fastNode = fast
++			}
++		} else {
++			// Keep the previous member while all probes are failing.
++			fastNode = fallback
+ 		}
+-		return u.fastNode, nil
++
++		u.setFastNode(fastNode)
++		return fastNode, nil
+ 	})
+ 	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
+ 		u.Touch()
+@@ -153,6 +192,172 @@ func (u *URLTest) fast(touch bool) C.Proxy {
+ 	return elm
+ }
+ 
++func (u *URLTest) snapshotState() (string, C.Proxy) {
++	u.stateMux.RLock()
++	defer u.stateMux.RUnlock()
++
++	return u.selected, u.fastNode
++}
++
++func (u *URLTest) getSelected() string {
++	u.stateMux.RLock()
++	defer u.stateMux.RUnlock()
++
++	return u.selected
++}
++
++func (u *URLTest) setFastNode(proxy C.Proxy) {
++	u.stateMux.Lock()
++	u.fastNode = proxy
++	u.stateMux.Unlock()
++}
++
++func (u *URLTest) setSelected(name string) {
++	u.stateMux.Lock()
++	u.selected = name
++	u.resetPersistentPinStateLocked()
++	u.stateMux.Unlock()
++}
++
++func (u *URLTest) clearSelectedIf(selected string) {
++	u.stateMux.Lock()
++	if u.selected == selected {
++		u.selected = ""
++		u.resetPersistentPinStateLocked()
++	}
++	u.stateMux.Unlock()
++}
++
++func (u *URLTest) PersistentPin() bool {
++	return u.persistentPin
++}
++
++func (u *URLTest) warnPersistentPinnedProxy(selected, reason string) {
++	interval := u.pinWarnInterval
++	if interval <= 0 {
++		interval = 10 * time.Second
++	}
++
++	shouldLog := false
++	counter := 0
++	threshold := u.pinAutoUnfixThreshold
++	if threshold <= 0 {
++		threshold = defaultPersistentPinAutoUnfixThreshold
++	}
++	u.stateMux.Lock()
++	now := time.Now()
++	if u.lastPinWarnFor != selected || u.lastPinWarnMsg != reason || now.Sub(u.lastPinWarnAt) >= interval {
++		u.lastPinWarnFor = selected
++		u.lastPinWarnMsg = reason
++		u.lastPinWarnAt = now
++		shouldLog = true
++	}
++	counter = u.pinAutoUnfixCount
++	u.stateMux.Unlock()
++	if !shouldLog {
++		return
++	}
++
++	switch reason {
++	case "missing":
++		log.Warnln("group [%s] cleared persistent pin because proxy [%s] no longer exists in current members", u.Name(), selected)
++	default:
++		log.Warnln("group [%s] keeps persistent pin on unhealthy proxy [%s]; traffic remains pinned until manual unfix (auto-unfix counter %d/%d)", u.Name(), selected, counter, threshold)
++	}
++}
++
++func (u *URLTest) resetPersistentPinStateLocked() {
++	u.pinAutoUnfixCount = 0
++	u.pinAutoUnfixLastTest = time.Time{}
++	u.lastPinWarnAt = time.Time{}
++	u.lastPinWarnFor = ""
++	u.lastPinWarnMsg = ""
++}
++
++func (u *URLTest) observePersistentPinnedResult(selected string, pinned C.Proxy, proxies []C.Proxy) bool {
++	history, ok := proxyTestHistory(pinned, u.testUrl)
++	if !ok {
++		return false
++	}
++	lastRecord := history[len(history)-1]
++	lastTestAt := lastRecord.Time
++	lastHealthy := lastRecord.Delay != 0
++	hasOtherAlive := false
++	if !lastHealthy {
++		for _, proxy := range proxies {
++			if proxy.Name() == selected {
++				continue
++			}
++			if proxy.AliveForTestUrl(u.testUrl) {
++				hasOtherAlive = true
++				break
++			}
++		}
++	}
++
++	threshold := u.pinAutoUnfixThreshold
++	if threshold <= 0 {
++		threshold = defaultPersistentPinAutoUnfixThreshold
++	}
++
++	autoUnfixed := false
++	reachedCount := 0
++	resetByHealthy := false
++	resetReason := ""
++	resetFrom := 0
++
++	u.stateMux.Lock()
++	if u.selected != selected || !lastTestAt.After(u.pinAutoUnfixLastTest) {
++		u.stateMux.Unlock()
++		return false
++	}
++
++	for _, record := range history {
++		if record.Time.After(u.pinAutoUnfixLastTest) && record.Delay != 0 {
++			resetByHealthy = true
++			break
++		}
++	}
++	u.pinAutoUnfixLastTest = lastTestAt
++	if resetByHealthy {
++		if u.pinAutoUnfixCount > 0 {
++			resetReason = "pinned proxy has successful test records"
++			resetFrom = u.pinAutoUnfixCount
++		}
++		u.pinAutoUnfixCount = 0
++	}
++	if lastHealthy {
++		if u.pinAutoUnfixCount > 0 {
++			resetReason = "pinned proxy recovered"
++			resetFrom = u.pinAutoUnfixCount
++		}
++		u.pinAutoUnfixCount = 0
++	} else if hasOtherAlive {
++		u.pinAutoUnfixCount++
++		if u.pinAutoUnfixCount >= threshold {
++			reachedCount = u.pinAutoUnfixCount
++			u.selected = ""
++			u.resetPersistentPinStateLocked()
++			autoUnfixed = true
++		}
++	} else {
++		if u.pinAutoUnfixCount > 0 {
++			resetReason = "no alternative alive proxies in group"
++			resetFrom = u.pinAutoUnfixCount
++		}
++		u.pinAutoUnfixCount = 0
++	}
++	u.stateMux.Unlock()
++
++	if resetReason != "" {
++		log.Warnln("group [%s] reset persistent pin auto-unfix counter for proxy [%s] from %d to 0 (%s)", u.Name(), selected, resetFrom, resetReason)
++	}
++	if autoUnfixed {
++		log.Warnln("group [%s] auto-unfixed persistent pin on proxy [%s] after %d consecutive unhealthy checks with alternative alive proxies", u.Name(), selected, reachedCount)
++	}
++	return autoUnfixed
++}
++
+ // SupportUDP implements C.ProxyAdapter
+ func (u *URLTest) SupportUDP() bool {
+ 	if u.disableUDP {
+@@ -173,15 +378,18 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
+ 		all = append(all, proxy.Name())
+ 	}
+ 	return json.Marshal(map[string]any{
+-		"type":           u.Type().String(),
+-		"now":            u.Now(),
+-		"all":            all,
+-		"testUrl":        u.testUrl,
+-		"expectedStatus": u.expectedStatus,
+-		"fixed":          u.selected,
+-		"hidden":         u.Hidden(),
+-		"icon":           u.Icon(),
+-		"emptyFallback":  u.EmptyFallback().Name(),
++		"type":                            u.Type().String(),
++		"now":                             u.Now(),
++		"all":                             all,
++		"testUrl":                         u.testUrl,
++		"expectedStatus":                  u.expectedStatus,
++		"fixed":                           u.getSelected(),
++		"persistentPin":                   u.persistentPin,
++		"pinUnhealthyLogInterval":         int(u.pinWarnInterval / time.Second),
++		"persistentPinAutoUnfixThreshold": u.pinAutoUnfixThreshold,
++		"hidden":                          u.Hidden(),
++		"icon":                            u.Icon(),
++		"emptyFallback":                   u.EmptyFallback().Name(),
+ 	})
+ }
+ 
+@@ -194,13 +402,26 @@ func (u *URLTest) Proxies() []C.Proxy {
+ }
+ 
+ func (u *URLTest) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
+-	return u.GroupBase.URLTest(ctx, u.testUrl, expectedStatus)
++	delays, err := u.GroupBase.URLTest(ctx, u.testUrl, expectedStatus)
++	// URL tests update alive/delay history; reset cache so next routing picks fresh best node.
++	u.fastSingle.Reset()
++	_ = u.fast(false)
++	return delays, err
+ }
+ 
+ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*URLTest, error) {
+ 	if emptyFallback == nil {
+ 		return nil, errors.New("empty fallback proxy not exist")
+ 	}
++	pinWarnInterval := 10 * time.Second
++	if option.PinUnhealthyLogInterval > 0 {
++		pinWarnInterval = time.Duration(option.PinUnhealthyLogInterval) * time.Second
++	}
++	pinAutoUnfixThreshold := defaultPersistentPinAutoUnfixThreshold
++	if option.PersistentPinAutoUnfixThreshold > 0 {
++		pinAutoUnfixThreshold = option.PersistentPinAutoUnfixThreshold
++	}
++
+ 	urlTest := &URLTest{
+ 		GroupBase: NewGroupBase(GroupBaseOption{
+ 			Name:           option.Name,
+@@ -215,11 +436,14 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
+ 			EmptyFallback:  emptyFallback,
+ 			Providers:      providers,
+ 		}),
+-		fastSingle:     singledo.NewSingle[C.Proxy](time.Second * 10),
+-		disableUDP:     option.DisableUDP,
+-		testUrl:        option.URL,
+-		expectedStatus: option.ExpectedStatus,
+-		tolerance:      urlTestOption.Tolerance,
++		fastSingle:            singledo.NewSingle[C.Proxy](time.Second * 10),
++		disableUDP:            option.DisableUDP,
++		testUrl:               option.URL,
++		expectedStatus:        option.ExpectedStatus,
++		tolerance:             urlTestOption.Tolerance,
++		persistentPin:         option.PersistentPin,
++		pinWarnInterval:       pinWarnInterval,
++		pinAutoUnfixThreshold: pinAutoUnfixThreshold,
+ 	}
+ 
+ 	return urlTest, nil
+diff --git a/core/Clash.Meta/adapter/outboundgroup/util.go b/core/Clash.Meta/adapter/outboundgroup/util.go
+index 22d6b189..ad2b5984 100644
+--- a/core/Clash.Meta/adapter/outboundgroup/util.go
++++ b/core/Clash.Meta/adapter/outboundgroup/util.go
+@@ -2,6 +2,7 @@ package outboundgroup
+ 
+ import (
+ 	"context"
++	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -35,3 +36,26 @@ type SelectAble interface {
+ var _ SelectAble = (*Fallback)(nil)
+ var _ SelectAble = (*URLTest)(nil)
+ var _ SelectAble = (*Selector)(nil)
++
++type PersistentPinAware interface {
++	PersistentPin() bool
++}
++
++func latestProxyTestTime(proxy C.Proxy, testURL string) (time.Time, bool) {
++	history, ok := proxyTestHistory(proxy, testURL)
++	if !ok || len(history) == 0 {
++		return time.Time{}, false
++	}
++
++	return history[len(history)-1].Time, true
++}
++
++func proxyTestHistory(proxy C.Proxy, testURL string) ([]C.DelayHistory, bool) {
++	extra := proxy.ExtraDelayHistories()
++	state, ok := extra[testURL]
++	if !ok || len(state.History) == 0 {
++		return nil, false
++	}
++
++	return state.History, true
++}
+diff --git a/core/Clash.Meta/docs/config.yaml b/core/Clash.Meta/docs/config.yaml
+index 66c7be69..2eacc55b 100644
+--- a/core/Clash.Meta/docs/config.yaml
++++ b/core/Clash.Meta/docs/config.yaml
+@@ -1783,6 +1783,9 @@ proxy-groups:
+       - vmess1
+     # tolerance: 150
+     # lazy: true
++    # persistent-pin: false # true 时固定节点将不再被自动测速流程释放
++    # pin-unhealthy-log-interval: 10 # persistent-pin=true 且固定节点异常时，日志提醒间隔（秒）
++    # persistent-pin-auto-unfix-threshold: 10 # persistent-pin=true 时生效，固定节点连续 N 次异常且每次都有其他可用节点时自动解除固定
+     # expected-status: 204 # 当健康检查返回状态码与期望值不符时，认为节点不可用
+     url: "https://cp.cloudflare.com/generate_204"
+     interval: 300
+@@ -1794,6 +1797,9 @@ proxy-groups:
+       - ss1
+       - ss2
+       - vmess1
++    # persistent-pin: false
++    # pin-unhealthy-log-interval: 10
++    # persistent-pin-auto-unfix-threshold: 10
+     url: "https://cp.cloudflare.com/generate_204"
+     interval: 300
+ 
+diff --git a/core/Clash.Meta/hub/route/groups.go b/core/Clash.Meta/hub/route/groups.go
+index 5d5e5b81..bef23f45 100644
+--- a/core/Clash.Meta/hub/route/groups.go
++++ b/core/Clash.Meta/hub/route/groups.go
+@@ -60,8 +60,10 @@ func getGroupDelay(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	if selectAble, ok := proxy.Adapter().(outboundgroup.SelectAble); ok && proxy.Type() != C.Selector {
+-		selectAble.ForceSet("")
+-		cachefile.Cache().SetSelected(proxy.Name(), "")
++		if pinAware, ok := proxy.Adapter().(outboundgroup.PersistentPinAware); !ok || !pinAware.PersistentPin() {
++			selectAble.ForceSet("")
++			cachefile.Cache().SetSelected(proxy.Name(), "")
++		}
+ 	}
+ 
+ 	query := r.URL.Query()
+-- 
+2.47.0.windows.2
+
