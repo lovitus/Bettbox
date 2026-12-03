@@ -38,11 +38,11 @@ env:
 
 jobs:
   prepare:
-    name: Resolve, patch, and test upstream source
+    name: Resolve, patch, and verify upstream source
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 60
+    timeout-minutes: 30
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -50,6 +50,8 @@ jobs:
       package_tag: ${{ steps.patch.outputs.package_tag }}
       upstream_sha: ${{ steps.patch.outputs.upstream_sha }}
       patched_sha: ${{ steps.patch.outputs.patched_sha }}
+      changed_dart: ${{ steps.patch.outputs.changed_dart }}
+      changed_tests: ${{ steps.patch.outputs.changed_tests }}
     steps:
       - name: Check out trusted builder
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -115,15 +117,21 @@ jobs:
 
           echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
           echo "patched_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo 'changed_dart<<EOF'
+            git diff --name-only --diff-filter=ACMR "${upstream_sha}..HEAD" -- 'lib/*.dart' 'lib/**/*.dart' 'test/*.dart' 'test/**/*.dart'
+            echo 'EOF'
+            echo 'changed_tests<<EOF'
+            git diff --name-only --diff-filter=ACMR "${upstream_sha}..HEAD" -- 'test/*_test.dart' 'test/**/*_test.dart'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Go for source verification and core tests
+      - name: Set up Go for gofmt source verification
         if: steps.resolve.outputs.should_build == 'true'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.25.x'
-          cache-dependency-path: |
-            source/core/go.sum
-            source/core/Clash.Meta/go.sum
+          cache: false
 
       - name: Verify patch scope, Go formatting, app links, and upstream matrix
         if: steps.resolve.outputs.should_build == 'true'
@@ -132,13 +140,51 @@ jobs:
           UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
         run: scripts/verify-source.sh source "$UPSTREAM_SHA"
 
-      - name: Archive pristine patched source before test builds
+      - name: Archive pristine patched source
         if: steps.resolve.outputs.should_build == 'true'
         shell: bash
         run: tar --exclude='source/.git' -czf source.tgz source
 
-      - name: Run Go unit and race tests (core and Clash.Meta)
+      - name: Upload verified patched source for test and build jobs
         if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.resolve.outputs.tag }}-patched-source
+          path: source.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Run Go and Flutter verification suites
+    needs: prepare
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Download patched source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ${{ needs.prepare.outputs.tag }}-patched-source
+          path: _source
+
+      - name: Extract patched source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir source
+          tar -xzf _source/source.tgz -C source --strip-components=1
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            source/core/go.sum
+            source/core/Clash.Meta/go.sum
+
+      - name: Run Go unit and race tests (core and Clash.Meta)
         shell: bash
         run: |
           set -euo pipefail
@@ -155,40 +201,40 @@ jobs:
           )
 
       - name: Set up Rust for editor FFI library in Flutter tests
-        if: steps.resolve.outputs.should_build == 'true'
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
 
       - name: Set up Flutter from upstream .fvmrc
-        if: steps.resolve.outputs.should_build == 'true'
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
           cache: true
-          cache-key: flutter-:channel:-:version:-prepare-${{ hashFiles('source/pubspec.lock') }}
+          cache-key: flutter-:channel:-:version:-test-${{ runner.arch }}-${{ hashFiles('source/pubspec.lock') }}
           flutter-version-file: 'source/.fvmrc'
 
       - name: Verify localizations, Dart analysis, and Flutter tests
-        if: steps.resolve.outputs.should_build == 'true'
         shell: bash
         working-directory: source
         env:
-          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+          CHANGED_DART: ${{ needs.prepare.outputs.changed_dart }}
+          CHANGED_TESTS: ${{ needs.prepare.outputs.changed_tests }}
         run: |
           set -euo pipefail
           rm -f "$HOME/.pub-cache/credentials.json"
           mkdir -p assets/data
+          (cd lib/l10n && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/l10n.before"
           flutter pub get
           dart run build_runner build --delete-conflicting-outputs
           dart run intl_utils:generate
-          git diff --exit-code -- lib/l10n
+          (cd lib/l10n && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/l10n.after"
+          diff -u "$RUNNER_TEMP/l10n.before" "$RUNNER_TEMP/l10n.after"
           (cd plugins/code_forge/rust && cargo build --release)
 
-          mapfile -t changed_dart < <(git diff --name-only --diff-filter=ACMR "${UPSTREAM_SHA}..HEAD" -- 'lib/*.dart' 'lib/**/*.dart' 'test/*.dart' 'test/**/*.dart')
+          mapfile -t changed_dart < <(grep -v '^$' <<< "$CHANGED_DART" || true)
           if (( ${#changed_dart[@]} > 0 )); then
             flutter analyze "${changed_dart[@]}"
           fi
 
-          mapfile -t changed_tests < <(git diff --name-only --diff-filter=ACMR "${UPSTREAM_SHA}..HEAD" -- 'test/*_test.dart' 'test/**/*_test.dart')
+          mapfile -t changed_tests < <(grep -v '^$' <<< "$CHANGED_TESTS" || true)
           test_targets=(
             test/clash/build_groups_test.dart
             test/common/patch_yaml_config_test.dart
@@ -198,15 +244,6 @@ jobs:
           done
           mapfile -t unique_tests < <(printf '%s\n' "${test_targets[@]}" | LC_ALL=C sort -u)
           flutter test "${unique_tests[@]}"
-
-      - name: Upload verified patched source for the build matrix
-        if: steps.resolve.outputs.should_build == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: ${{ steps.resolve.outputs.tag }}-patched-source
-          path: source.tgz
-          if-no-files-found: error
-          retention-days: 7
 
   build:
     name: Build ${{ matrix.platform }} ${{ matrix.arch }}${{ matrix.compatible == true && ' compatible' || '' }} ${{ matrix.standard == true && 'Standard' || 'slim' }}
@@ -270,17 +307,17 @@ jobs:
             compatible: true
             standard: true
           - platform: macos
-            os: macos-26
+            os: macos-15-intel
             arch: arm64
           - platform: macos
-            os: macos-26
+            os: macos-15-intel
             arch: amd64
           - platform: macos
-            os: macos-26
+            os: macos-15-intel
             arch: arm64
             standard: true
           - platform: macos
-            os: macos-26
+            os: macos-15-intel
             arch: amd64
             standard: true
           - platform: linux
@@ -350,7 +387,7 @@ jobs:
         if: matrix.platform == 'macos'
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
-          targets: ${{ matrix.arch == 'amd64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Set up Java (Android)
         if: matrix.platform == 'android'
@@ -369,6 +406,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ~/.gradle/init.d
+          cat >> ~/.gradle/gradle.properties <<'EOF'
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          systemProp.org.gradle.internal.repository.max.tentatives=5
+          systemProp.org.gradle.internal.repository.initial.backoff=2000
+          EOF
           cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
           def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
           def redirect = { RepositoryHandler repositories ->
@@ -380,6 +423,10 @@ jobs:
               }
           }
           beforeSettings { settings ->
+              redirect(settings.pluginManagement.repositories)
+              redirect(settings.dependencyResolutionManagement.repositories)
+          }
+          settingsEvaluated { settings ->
               redirect(settings.pluginManagement.repositories)
               redirect(settings.dependencyResolutionManagement.repositories)
           }
@@ -434,12 +481,13 @@ jobs:
           go-version: ${{ matrix.compatible == true && '1.24.x' || '1.25.x' }}
           cache-dependency-path: source/core/go.sum
 
-      - name: Select Xcode 26 (macOS)
+      - name: Select Xcode (macOS)
         if: matrix.platform == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          xcode="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcode="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)"
+          [[ -n "$xcode" ]] || { echo 'Xcode 16+ was not found on runner' >&2; exit 1; }
           sudo xcode-select -s "$xcode"
           xcodebuild -version
 
@@ -449,7 +497,7 @@ jobs:
         with:
           channel: stable
           cache: true
-          cache-key: flutter-:channel:-:version:-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('source/pubspec.lock') }}
+          cache-key: flutter-:channel:-:version:-${{ matrix.platform }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('source/pubspec.lock') }}
           flutter-version-file: 'source/.fvmrc'
 
       - name: Set up Flutter (ARM)
@@ -680,7 +728,7 @@ jobs:
       matrix:
         arch: [arm64, amd64]
         standard: [false, true]
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 90
     outputs:
       signing_mode: ${{ steps.sign.outputs.signing_mode }}
@@ -722,7 +770,7 @@ jobs:
 
   release:
     name: Validate complete release and optionally publish
-    needs: [prepare, build, sign-android, sign-macos]
+    needs: [prepare, test, build, sign-android, sign-macos]
     if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
     runs-on: ubuntu-24.04
     steps:
@@ -942,7 +990,7 @@ jobs:
 
   report-failure:
     name: Report automation failure
-    needs: [prepare, build, sign-android, sign-macos, release]
+    needs: [prepare, test, build, sign-android, sign-macos, release]
     if: >-
       ${{
         always() && github.ref == 'refs/heads/main' && !inputs.validation_only &&
@@ -951,6 +999,7 @@ jobs:
           (
             needs.prepare.outputs.should_build == 'true' &&
             (
+              needs.test.result != 'success' ||
               needs.build.result != 'success' ||
               needs.sign-android.result != 'success' ||
               needs.sign-macos.result != 'success' ||
@@ -966,6 +1015,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PREPARE_RESULT: ${{ needs.prepare.result }}
+          TEST_RESULT: ${{ needs.test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           ANDROID_SIGN_RESULT: ${{ needs.sign-android.result }}
           MACOS_SIGN_RESULT: ${{ needs.sign-macos.result }}
@@ -979,6 +1029,7 @@ jobs:
 
           - Upstream tag: ${UPSTREAM_TAG:-unresolved}
           - Prepare: ${PREPARE_RESULT}
+          - Verification tests: ${TEST_RESULT}
           - Build matrix: ${BUILD_RESULT}
           - Android signing: ${ANDROID_SIGN_RESULT}
           - macOS signing/packaging: ${MACOS_SIGN_RESULT}

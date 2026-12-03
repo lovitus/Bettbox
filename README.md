@@ -39,7 +39,7 @@ https://github.com/lovitus/Bettbox
 | Android | arm64-v8a / x86_64 / armeabi-v7a / universal | ubuntu-24.04 |
 | Windows | amd64 / amd64 compatible | windows-2022 |
 | Windows | arm64 | windows-11-arm |
-| macOS | Apple Silicon (arm64) / Intel (amd64) | macos-26 |
+| macOS | Apple Silicon (arm64) / Intel (amd64) | macos-15-intel |
 | Linux | amd64 / amd64 compatible | ubuntu-22.04 |
 | Linux | arm64 | ubuntu-24.04-arm |
 
