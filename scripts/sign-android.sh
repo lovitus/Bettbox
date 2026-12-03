@@ -14,17 +14,15 @@ sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
 py_cmd="$(command -v python3 || command -v python)"
 [[ -n "$py_cmd" ]] || { echo 'python3 or python is required' >&2; exit 1; }
 
-build_tools=""
-if [[ -d "$sdk_root/build-tools" ]]; then
-  build_tools="$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-fi
-if [[ -z "$build_tools" || ! -x "$build_tools/apksigner" ]]; then
+verified_build_tools_version="${ANDROID_BUILD_TOOLS_VERSION:-36.0.0}"
+build_tools="$sdk_root/build-tools/$verified_build_tools_version"
+if [[ ! -x "$build_tools/apksigner" || ! -x "$build_tools/zipalign" ]]; then
   if [[ -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager" ]]; then
-    yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" >/dev/null 2>&1 || true
-    if [[ -d "$sdk_root/build-tools" ]]; then
-      build_tools="$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-    fi
+    yes | "$sdk_root/cmdline-tools/latest/bin/sdkmanager" "build-tools;${verified_build_tools_version}" >/dev/null 2>&1 || true
   fi
+fi
+if [[ ! -x "$build_tools/apksigner" && -d "$sdk_root/build-tools" ]]; then
+  build_tools="$(find "$sdk_root/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
 fi
 zipalign="$build_tools/zipalign"
 apksigner="$build_tools/apksigner"
@@ -159,10 +157,12 @@ for input in "${inputs[@]}"; do
     --out "$output" \
     "$aligned"
   rm -f "$output.idsig"
-  "$apksigner" verify --verbose --print-certs "$output" > "$cert_report"
-  digest="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$cert_report" | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+  "$apksigner" verify --verbose "$output"
+  "$apksigner" verify --print-certs "$output" | tee "$cert_report"
+  digest="$(sed -n 's/^Signer.* certificate SHA-256 digest: //p' "$cert_report" | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')"
   [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || {
-    echo "failed to read Signer #1 SHA-256 digest for $filename" >&2
+    echo "failed to read Signer SHA-256 digest for $filename:" >&2
+    cat "$cert_report" >&2
     exit 1
   }
   if [[ -z "$recorded_digest" ]]; then

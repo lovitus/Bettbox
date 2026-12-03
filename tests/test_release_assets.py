@@ -176,8 +176,11 @@ class AndroidSigning(unittest.TestCase):
             tools / "apksigner",
             (
                 'if [ "$1" = verify ]; then\n'
-                '  basename "$4" >> "$VERIFY_LOG"\n'
-                f'  echo "Signer #1 certificate SHA-256 digest: {CERT_SHA256}"\n'
+                '  apk_arg="${!#}"\n'
+                '  if [ "$2" = "--print-certs" ]; then\n'
+                '    basename "$apk_arg" >> "$VERIFY_LOG"\n'
+                f'    echo "Signer #1 certificate SHA-256 digest: {CERT_SHA256}"\n'
+                '  fi\n'
                 '  exit 0\n'
                 'fi\n'
                 'ks_type="auto"\n'
