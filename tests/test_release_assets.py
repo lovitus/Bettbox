@@ -74,6 +74,19 @@ def write_executable(path: Path, body: str) -> None:
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_shell_scripts_have_executable_git_mode(self):
+        git_dir = REPO_ROOT / ".git"
+        if not git_dir.exists():
+            return
+        out = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "-s", "scripts/*.sh"],
+            text=True, encoding="utf-8",
+        )
+        rows = [line.split() for line in out.strip().splitlines() if line.strip()]
+        self.assertGreaterEqual(len(rows), 6)
+        for row in rows:
+            self.assertEqual(row[0], "100755", f"Expected 100755 executable git mode for {row[-1]}, got {row[0]}")
+
     def test_upstream_release_contract(self):
         extra_names = [
             "Bettbox-1.20.3-macos-amd64-compatible.dmg",
