@@ -12,7 +12,7 @@ https://github.com/lovitus/Bettbox
 
 1. `0001-feat-core-persistent-pin.patch` — 移植 [MetaCubeX/mihomo PR #2627](https://github.com/MetaCubeX/mihomo/pull/2627) 的完整功能：在仍有存活节点时避免选择超时节点，并为 `url-test` 与 `fallback` 代理组提供 `persistent-pin`、`pin-unhealthy-log-interval` 和 `persistent-pin-auto-unfix-threshold`。
 2. `0002-feat-nodes-mesh-and-socks-templates.patch` — 为 EasyTier、ZeroTier、Tailscale 与 SOCKS 提供一级节点新建入口、可编辑本地化配置模板、字段参考说明以及前端/内核保存校验。
-3. `0003-feat-nodes-auto-group-injection.patch` — 支持将非托管配置中的自定义节点（含直连注入与落地节点 `dialer-proxy` 模式）绑定至 `url-test`、`fallback` 和 `load-balance` 代理组，并在前端与内核双重拦截代理环路（对应上游 Issue #690）。
+3. `0003-feat-nodes-auto-group-injection.patch` — 支持将非托管配置中的自定义节点（含直连注入与落地节点 `dialer-proxy` 模式）绑定至 `url-test`、`fallback` 和 `load-balance` 代理组，提供显式「仅入网 / 待用前置」模式与本机节点一键前置选择，并在前端与内核双重拦截代理环路（对应上游 Issue #690）。
 
 若未来上游合并其中某项特性或调整相关源码，只需独立移除或刷新对应 `.patch` 并同步更新 `scripts/verify-source.sh` 审核清单，绝不静默跳过冲突。
 

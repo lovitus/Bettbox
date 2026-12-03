@@ -64,8 +64,10 @@ FEATURE_ANCHORS=(
   'core/socks_nodes.go::func validateNodeMapping('
   'lib/views/profiles/node_reference_view.dart::class NodeConfigReferenceView'
   'lib/views/profiles/nodes.dart::EditorPage buildNodeEditorPage('
-  # --- Patch 0003: auto-group binding & cycle-prevention anchors ---
+  # --- Patch 0003: auto-group binding, underlay mode & cycle-prevention anchors ---
   'lib/views/profiles/node_group_binding.dart::frontBlockedGroupsOf'
+  'lib/views/profiles/node_group_binding.dart::localFrontCandidatesOf'
+  'lib/views/profiles/node_group_binding.dart::underlayChipLabelOf'
   'core/nodes_groups.go::combineGroupFilter'
   'core/nodes_groups.go::canInsertExplicitProxy'
 )
