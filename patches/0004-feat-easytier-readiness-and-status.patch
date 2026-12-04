@@ -1,0 +1,596 @@
+From f4367efa2cf7fd70970f9c042495e6ff36bac43f Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:50:00 +0800
+Subject: [PATCH 4/5] feat(easytier): wait for route readiness and surface
+ connect status
+
+Wait for OSPF peer route and DHCP IPv4 readiness on cold DialContext, ListenPacketContext, and overlayActivate calls, and keep overlayStatus in starting state with throttled connect_error diagnostics until peers and IPv4 are ready.
+---
+ core/Clash.Meta/adapter/outbound/easytier.go  | 315 ++++++++++++++++--
+ .../outbound/easytier_readiness_test.go       | 133 ++++++++
+ .../outbound/patch_overlay_easytier.go        |  21 +-
+ 3 files changed, 439 insertions(+), 30 deletions(-)
+ create mode 100644 core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
+
+diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
+index 76d0933..cf4f3d6 100644
+--- a/core/Clash.Meta/adapter/outbound/easytier.go
++++ b/core/Clash.Meta/adapter/outbound/easytier.go
+@@ -4,14 +4,17 @@ package outbound
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/component/easytier"
+@@ -25,33 +28,45 @@ import (
+ )
+ 
+ const (
+-	easyTierDefaultStateDir = "easytier"
+-	easyTierInstanceIDFile  = "instance_id"
+-	easyTierDNSTTL          = 60
+-	easyTierMinBackoff      = time.Second
+-	easyTierMaxBackoff      = 30 * time.Second
++	easyTierDefaultStateDir     = "easytier"
++	easyTierInstanceIDFile      = "instance_id"
++	easyTierDNSTTL              = 60
++	easyTierMinBackoff          = time.Second
++	easyTierMaxBackoff          = 30 * time.Second
++	easyTierDialReadyWait       = 5 * time.Second
++	easyTierActivateReadyWait   = 3 * time.Second
++	easyTierReadyPollInterval   = 100 * time.Millisecond
++	easyTierConnectWarnInterval = 15 * time.Second
+ )
+ 
+ var errEasyTierClosed = errors.New("easytier outbound closed")
+ 
+ type EasyTier struct {
+ 	*Base
+-	option     EasyTierOption
+-	configTOML string
+-	stateDir   string
+-	instanceID string
+-	zone       string
+-	ctx        context.Context
+-	cancel     context.CancelFunc
+-	loopOnce   sync.Once
+-	startMu    sync.Mutex
+-	closed     bool
+-	readyCh    chan struct{}
+-	mu         sync.Mutex
+-	host       *corehost.Host
+-	instance   *corehost.Instance
+-	loopErr    error
+-	unregister func()
++	option          EasyTierOption
++	configTOML      string
++	stateDir        string
++	instanceID      string
++	zone            string
++	ctx             context.Context
++	cancel          context.CancelFunc
++	loopOnce        sync.Once
++	startMu         sync.Mutex
++	closed          bool
++	readyCh         chan struct{}
++	mu              sync.Mutex
++	host            *corehost.Host
++	instance        *corehost.Instance
++	loopErr         error
++	statusMu        sync.RWMutex
++	lastConnectErr  string
++	lastWarnErr     string
++	lastWarnAt      time.Time
++	notifyMu        sync.Mutex
++	notifyCh        chan struct{}
++	routeReady      atomic.Bool
++	probeRouteReady func(context.Context, *corehost.Instance) bool
++	unregister      func()
+ }
+ 
+ type EasyTierOption struct {
+@@ -286,6 +301,7 @@ func (e *EasyTier) loop() {
+ }
+ 
+ func (e *EasyTier) init() error {
++	e.routeReady.Store(false)
+ 	if err := os.MkdirAll(e.stateDir, 0o755); err != nil {
+ 		return fmt.Errorf("easytier: create state-dir: %w", err)
+ 	}
+@@ -369,8 +385,22 @@ func (e *EasyTier) serve() string {
+ 				return "instance stopped"
+ 			}
+ 			switch event.Kind {
+-			case "peer_added", "peer_removed":
++			case "peer_added":
++				e.clearConnectError()
++				e.pulseNotify()
+ 				log.Infoln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
++			case "peer_removed":
++				e.routeReady.Store(false)
++				log.Infoln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
++			case "peer_connection_added":
++				e.clearConnectError()
++				e.pulseNotify()
++				log.Debugln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
++			case "proxy_cidrs_updated":
++				e.pulseNotify()
++				log.Debugln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
++			case "connect_error":
++				e.recordConnectError(event.Message)
+ 			default:
+ 				log.Debugln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
+ 			}
+@@ -445,10 +475,234 @@ func (e *EasyTier) resolveIPv4(ctx context.Context, host string) (netip.Addr, er
+ 	return ips[0], nil
+ }
+ 
++func (e *EasyTier) needsDHCP() bool {
++	return e.option.DHCP || strings.TrimSpace(e.option.IPv4) == ""
++}
++
++func (e *EasyTier) recordConnectError(raw string) {
++	msg := formatConnectError(raw)
++	if msg == "" {
++		return
++	}
++	now := time.Now()
++	e.statusMu.Lock()
++	e.lastConnectErr = msg
++	shouldWarn := msg != e.lastWarnErr || e.lastWarnAt.IsZero() || now.Sub(e.lastWarnAt) >= easyTierConnectWarnInterval
++	if shouldWarn {
++		e.lastWarnErr = msg
++		e.lastWarnAt = now
++	}
++	e.statusMu.Unlock()
++	if shouldWarn {
++		log.Warnln("[EasyTier](%s) connect_error: %s", e.Name(), msg)
++	} else {
++		log.Debugln("[EasyTier](%s) connect_error: %s", e.Name(), msg)
++	}
++}
++
++func (e *EasyTier) clearConnectError() {
++	e.statusMu.Lock()
++	e.lastConnectErr = ""
++	e.lastWarnErr = ""
++	e.lastWarnAt = time.Time{}
++	e.statusMu.Unlock()
++}
++
++func (e *EasyTier) connectError() string {
++	e.statusMu.RLock()
++	defer e.statusMu.RUnlock()
++	return e.lastConnectErr
++}
++
++func (e *EasyTier) waitNotifyChannel() <-chan struct{} {
++	e.notifyMu.Lock()
++	defer e.notifyMu.Unlock()
++	if e.notifyCh == nil {
++		e.notifyCh = make(chan struct{})
++	}
++	return e.notifyCh
++}
++
++func (e *EasyTier) pulseNotify() {
++	e.notifyMu.Lock()
++	if e.notifyCh != nil {
++		close(e.notifyCh)
++		e.notifyCh = make(chan struct{})
++	}
++	e.notifyMu.Unlock()
++}
++
++func formatConnectError(raw string) string {
++	trimmed := strings.TrimSpace(raw)
++	if trimmed == "" {
++		return ""
++	}
++	var jsonPayload struct {
++		ConnectError []string `json:"ConnectError"`
++	}
++	if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &jsonPayload) == nil && len(jsonPayload.ConnectError) >= 3 {
++		dst := strings.TrimSpace(jsonPayload.ConnectError[0])
++		errText := strings.TrimSpace(jsonPayload.ConnectError[2])
++		if dst != "" && errText != "" {
++			return dst + ": " + errText
++		}
++	}
++	if inner, ok := strings.CutPrefix(trimmed, "ConnectError("); ok && strings.HasSuffix(inner, ")") {
++		inner = strings.TrimSuffix(inner, ")")
++		if fields, ok := splitQuotedRustTuple(inner); ok && len(fields) >= 3 {
++			dst := strings.TrimSpace(fields[0])
++			errText := strings.TrimSpace(fields[2])
++			if dst != "" && errText != "" {
++				return dst + ": " + errText
++			}
++		}
++	}
++	return trimmed
++}
++
++func splitQuotedRustTuple(s string) ([]string, bool) {
++	var fields []string
++	rest := strings.TrimSpace(s)
++	for rest != "" {
++		if rest[0] != '"' {
++			return nil, false
++		}
++		escaped := false
++		end := -1
++		for i := 1; i < len(rest); i++ {
++			if escaped {
++				escaped = false
++				continue
++			}
++			if rest[i] == '\\' {
++				escaped = true
++				continue
++			}
++			if rest[i] == '"' {
++				end = i
++				break
++			}
++		}
++		if end < 0 {
++			return nil, false
++		}
++		unquoted, err := strconv.Unquote(rest[:end+1])
++		if err != nil {
++			unquoted = rest[1:end]
++		}
++		fields = append(fields, unquoted)
++		rest = strings.TrimSpace(rest[end+1:])
++		if rest == "" {
++			break
++		}
++		if rest[0] != ',' {
++			return nil, false
++		}
++		rest = strings.TrimSpace(rest[1:])
++	}
++	return fields, len(fields) > 0
++}
++
++func (e *EasyTier) checkRouteReady(ctx context.Context, instance *corehost.Instance) bool {
++	if e.probeRouteReady != nil {
++		if e.probeRouteReady(ctx, instance) {
++			e.clearConnectError()
++			e.routeReady.Store(true)
++			return true
++		}
++		return false
++	}
++	if instance == nil || instance.State() != corehost.StateRunning {
++		return false
++	}
++	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
++	defer cancel()
++
++	var selfPeerID uint32
++	info, err := instance.ShowNodeInfo(probeCtx)
++	if err == nil && info != nil {
++		selfPeerID = info.GetPeerId()
++	}
++	if e.needsDHCP() {
++		if err != nil || info == nil {
++			return false
++		}
++		ip, ipErr := easytier.ParseNodeIPv4(info.GetIpv4Addr())
++		if ipErr != nil || !ip.IsValid() || !ip.Is4() || ip.IsUnspecified() {
++			return false
++		}
++	}
++
++	e.mu.Lock()
++	instanceID := e.instanceID
++	e.mu.Unlock()
++
++	routes, err := instance.ListRoute(probeCtx)
++	if err != nil {
++		return false
++	}
++	for _, route := range routes {
++		if route == nil {
++			continue
++		}
++		if selfPeerID != 0 && route.GetPeerId() == selfPeerID {
++			continue
++		}
++		if instanceID != "" && route.GetInstId() == instanceID {
++			continue
++		}
++		e.clearConnectError()
++		e.routeReady.Store(true)
++		return true
++	}
++	return false
++}
++
++func (e *EasyTier) waitRouteReady(ctx context.Context, instance *corehost.Instance, maxWait time.Duration) error {
++	if e.routeReady.Load() {
++		return nil
++	}
++	if maxWait <= 0 || (instance == nil && e.probeRouteReady == nil) {
++		return nil
++	}
++	if e.checkRouteReady(ctx, instance) {
++		return nil
++	}
++	timer := time.NewTimer(maxWait)
++	defer timer.Stop()
++	ticker := time.NewTicker(easyTierReadyPollInterval)
++	defer ticker.Stop()
++	for {
++		notifyCh := e.waitNotifyChannel()
++		if e.checkRouteReady(ctx, instance) {
++			return nil
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-e.ctx.Done():
++			return errEasyTierClosed
++		case <-timer.C:
++			return nil
++		case <-notifyCh:
++		case <-ticker.C:
++		}
++	}
++}
++
+ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+ 	if err = e.ensureStarted(ctx); err != nil {
+ 		return nil, err
+ 	}
++	instance, err := e.currentInstance()
++	if err != nil {
++		return nil, err
++	}
++	if len(e.option.Peers) > 0 {
++		if err = e.waitRouteReady(ctx, instance, easyTierDialReadyWait); err != nil {
++			return nil, err
++		}
++	}
+ 	host := metadata.Host
+ 	if host == "" && metadata.DstIP.IsValid() {
+ 		host = metadata.DstIP.String()
+@@ -457,10 +711,6 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	instance, err := e.currentInstance()
+-	if err != nil {
+-		return nil, err
+-	}
+ 	address := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", metadata.DstPort))
+ 	conn, err := instance.Dial(ctx, "tcp4", address)
+ 	if err != nil {
+@@ -476,13 +726,18 @@ func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata
+ 	if err = e.ensureStarted(ctx); err != nil {
+ 		return nil, err
+ 	}
+-	if err = e.ResolveUDP(ctx, metadata); err != nil {
+-		return nil, err
+-	}
+ 	instance, err := e.currentInstance()
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if len(e.option.Peers) > 0 {
++		if err = e.waitRouteReady(ctx, instance, easyTierDialReadyWait); err != nil {
++			return nil, err
++		}
++	}
++	if err = e.ResolveUDP(ctx, metadata); err != nil {
++		return nil, err
++	}
+ 	pc, err := instance.ListenPacket("udp4", ":0")
+ 	if err != nil {
+ 		return nil, err
+@@ -530,10 +785,12 @@ func (e *EasyTier) Close() error {
+ 		e.readyCh = nil
+ 	}
+ 	e.startMu.Unlock()
++	e.pulseNotify()
+ 	return e.shutdown()
+ }
+ 
+ func (e *EasyTier) shutdown() error {
++	e.routeReady.Store(false)
+ 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+ 	defer cancel()
+ 	e.mu.Lock()
+diff --git a/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
+new file mode 100644
+index 0000000..44f73ac
+--- /dev/null
++++ b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
+@@ -0,0 +1,133 @@
++//go:build !no_easytier
++
++package outbound
++
++import (
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	corehost "github.com/easytier/easytier/easytier-go"
++)
++
++func newTestEasyTierForReadiness(t *testing.T, peers []string, dhcp bool, ipv4 string) *EasyTier {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	return &EasyTier{
++		Base: NewBase(BaseOption{Name: "et-test"}),
++		option: EasyTierOption{
++			Name:        "et-test",
++			NetworkName: "mesh",
++			Peers:       peers,
++			DHCP:        dhcp,
++			IPv4:        ipv4,
++		},
++		ctx:    ctx,
++		cancel: cancel,
++	}
++}
++
++func TestFormatConnectError(t *testing.T) {
++	cases := []struct {
++		name string
++		raw  string
++		want string
++	}{
++		{
++			name: "rust debug tuple",
++			raw:  `ConnectError("tcp://203.0.113.10:11010", "Both", "early eof")`,
++			want: "tcp://203.0.113.10:11010: early eof",
++		},
++		{
++			name: "serde json variant",
++			raw:  `{"ConnectError":["udp://203.0.113.10:11010","V4","timed out"]}`,
++			want: "udp://203.0.113.10:11010: timed out",
++		},
++		{
++			name: "already formatted",
++			raw:  "tcp://203.0.113.10:11010: connection refused",
++			want: "tcp://203.0.113.10:11010: connection refused",
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := formatConnectError(tc.raw); got != tc.want {
++				t.Fatalf("formatConnectError(%q) = %q, want %q", tc.raw, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestEasyTierConnectErrorTrackAndClear(t *testing.T) {
++	et := newTestEasyTierForReadiness(t, []string{"tcp://203.0.113.10:11010"}, true, "")
++	et.recordConnectError(`ConnectError("tcp://203.0.113.10:11010", "Both", "connection reset")`)
++	if got := et.connectError(); got != "tcp://203.0.113.10:11010: connection reset" {
++		t.Fatalf("connectError = %q", got)
++	}
++	firstWarnAt := et.lastWarnAt
++	if firstWarnAt.IsZero() {
++		t.Fatal("expected lastWarnAt to be recorded")
++	}
++
++	// Duplicate error within 15s keeps error text without resetting warn timestamp.
++	et.recordConnectError(`ConnectError("tcp://203.0.113.10:11010", "Both", "connection reset")`)
++	if !et.lastWarnAt.Equal(firstWarnAt) {
++		t.Fatalf("expected duplicate error to be throttled: %v vs %v", et.lastWarnAt, firstWarnAt)
++	}
++
++	et.clearConnectError()
++	if got := et.connectError(); got != "" {
++		t.Fatalf("expected cleared connectError, got %q", got)
++	}
++}
++
++func TestWaitRouteReadyWakesOnPulseAndFallsThroughOnMaxWait(t *testing.T) {
++	et := newTestEasyTierForReadiness(t, []string{"tcp://203.0.113.10:11010"}, true, "")
++	var ready atomic.Bool
++	et.probeRouteReady = func(context.Context, *corehost.Instance) bool {
++		return ready.Load()
++	}
++
++	// 1. Bounded maxWait expires cleanly (nil error) while caller ctx is still alive.
++	start := time.Now()
++	if err := et.waitRouteReady(context.Background(), nil, 80*time.Millisecond); err != nil {
++		t.Fatalf("expected nil on maxWait fallthrough, got %v", err)
++	}
++	if elapsed := time.Since(start); elapsed < 60*time.Millisecond || elapsed > 500*time.Millisecond {
++		t.Fatalf("unexpected maxWait elapsed: %v", elapsed)
++	}
++
++	// 2. Event pulse wakes waitRouteReady immediately and caches warm fast-path.
++	et.recordConnectError("tcp://203.0.113.10:11010: eof")
++	go func() {
++		time.Sleep(30 * time.Millisecond)
++		ready.Store(true)
++		et.pulseNotify()
++	}()
++	start = time.Now()
++	if err := et.waitRouteReady(context.Background(), nil, 3*time.Second); err != nil {
++		t.Fatalf("waitRouteReady failed: %v", err)
++	}
++	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
++		t.Fatalf("waitRouteReady did not wake promptly on pulse: %v", elapsed)
++	}
++	if !et.routeReady.Load() {
++		t.Fatal("expected routeReady fast path to be set")
++	}
++	if got := et.connectError(); got != "" {
++		t.Fatalf("expected connectError cleared once route ready, got %q", got)
++	}
++
++	// 3. Caller context cancellation returns ctx.Err().
++	et.routeReady.Store(false)
++	ready.Store(false)
++	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
++	defer cancel()
++	err := et.waitRouteReady(ctx, nil, 5*time.Second)
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("expected DeadlineExceeded, got %v", err)
++	}
++}
+diff --git a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
+index 9f35fd5..00ebda6 100644
+--- a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
++++ b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
+@@ -46,7 +46,15 @@ func (e *EasyTier) overlayActivate(ctx context.Context) error {
+ 	for {
+ 		select {
+ 		case err := <-done:
+-			return err
++			if err != nil {
++				return err
++			}
++			if len(e.option.Peers) > 0 {
++				if instance, instErr := e.currentInstance(); instErr == nil {
++					return e.waitRouteReady(ctx, instance, easyTierActivateReadyWait)
++				}
++			}
++			return nil
+ 		case <-ticker.C:
+ 			e.mu.Lock()
+ 			err := e.loopErr
+@@ -135,5 +143,16 @@ func (e *EasyTier) overlayStatus(ctx context.Context, activated bool) OverlaySta
+ 	}
+ 	sort.Strings(result.Routes[base:])
+ 	sortOverlayPeers(result.Peers)
++	if len(e.option.Peers) > 0 {
++		if len(result.Peers) == 0 || (e.needsDHCP() && len(result.IPs) == 0) {
++			result.State = OverlayStarting
++			if connectErr := e.connectError(); connectErr != "" && result.Error == "" {
++				result.Error = connectErr
++			}
++		} else {
++			e.clearConnectError()
++			result.State = OverlayConnected
++		}
++	}
+ 	return result
+ }
+-- 
+2.47.0.windows.2
+

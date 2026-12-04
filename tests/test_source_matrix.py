@@ -1,11 +1,13 @@
 """Exercise the source gate against supported and unreviewed matrix and .fvmrc changes."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify-source.sh"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts/verify-source.sh"
 CODE = SCRIPT.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
 V197 = "5df714e0d5f133f3a4146dc2b1adfb2311f5f0d0"
 V198 = "88b9597ad88f597e61a2843ad6fe33d5bdee8950"
@@ -147,6 +149,34 @@ class SourceMatrix(unittest.TestCase):
         for marker in [" && !standard", "if (makePortable)", "-portable.zip"]:
             with self.subTest(package_marker=marker):
                 self.check_gate(current, False, packager=PACKAGER.replace(marker, ""))
+
+    def test_patch_series_manifest_matches_patch_files(self):
+        patch_files = sorted((REPO_ROOT / "patches").glob("*.patch"))
+        self.assertEqual(len(patch_files), 5)
+
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        subjects_block = script_text.split("PATCH_SUBJECTS=(\n", 1)[1].split("\n)", 1)[0]
+        manifest_subjects = re.findall(r'^\s*"([^"]+)"\s*$', subjects_block, flags=re.MULTILINE)
+        self.assertEqual(len(manifest_subjects), len(patch_files))
+
+        actual_subjects = []
+        for patch_file in patch_files:
+            raw = patch_file.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"CRLF line endings found in {patch_file.name}")
+            header = raw.decode("utf-8").split("\n---\n", 1)[0]
+            lines = header.splitlines()
+            subject_parts = []
+            in_subject = False
+            for line in lines:
+                if line.startswith("Subject: "):
+                    in_subject = True
+                    subject_parts.append(re.sub(r"^Subject:\s*\[PATCH[^\]]*\]\s*", "", line))
+                elif in_subject and line.startswith(" "):
+                    subject_parts.append(line.lstrip(" "))
+                elif in_subject:
+                    break
+            actual_subjects.append(" ".join(subject_parts))
+        self.assertEqual(actual_subjects, manifest_subjects)
 
 
 if __name__ == "__main__":

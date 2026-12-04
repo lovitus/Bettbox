@@ -1,6 +1,6 @@
 # Bettbox Mesh & Persistent-Pin Builder
 
-这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 自 `v1.20.3` 起的正式版和预发布版，按顺序应用三个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
+这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 自 `v1.20.3` 起的正式版和预发布版，按顺序应用五个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
 
 应用内的 GitHub 入口、检查更新接口与安装包自动下载校验均指向：
 
@@ -8,11 +8,13 @@ https://github.com/lovitus/Bettbox
 
 ## 补丁边界
 
-仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的三个模块化 `git format-patch` 补丁：
+仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的五个模块化 `git format-patch` 补丁：
 
 1. `0001-feat-core-persistent-pin.patch` — 移植 [MetaCubeX/mihomo PR #2627](https://github.com/MetaCubeX/mihomo/pull/2627) 的完整功能：在仍有存活节点时避免选择超时节点，并为 `url-test` 与 `fallback` 代理组提供 `persistent-pin`、`pin-unhealthy-log-interval` 和 `persistent-pin-auto-unfix-threshold`。
 2. `0002-feat-nodes-mesh-and-socks-templates.patch` — 为 EasyTier、ZeroTier、Tailscale 与 SOCKS 提供一级节点新建入口、可编辑本地化配置模板、字段参考说明以及前端/内核保存校验。
 3. `0003-feat-nodes-auto-group-injection.patch` — 支持将非托管配置中的自定义节点（含直连注入与落地节点 `dialer-proxy` 模式）绑定至 `url-test`、`fallback` 和 `load-balance` 代理组，提供显式「仅入网 / 待用前置」模式与本机节点一键前置选择，并在前端与内核双重拦截代理环路（对应上游 Issue #690）。
+4. `0004-feat-easytier-readiness-and-status.patch` — 在 EasyTier 冷启动拨号与手动激活时等待 OSPF 对端路由及 DHCP 虚拟 IPv4 就绪，并在对端尚未连通前维持 `starting` 状态与节流的 `connect_error` 诊断提示。
+5. `0005-feat-easytier-stealth-obfs.patch` — 提供可选的 `stealth-mode` 与 `stealth-window-secs` 节点字段，纯 Go 实现 [lovitus/easytier](https://github.com/lovitus/easytier) Stealth v1（TCP/UDP 门控、`Noise_XX` 会话桥接与原版自动回退）完整协议兼容。
 
 若未来上游合并其中某项特性或调整相关源码，只需独立移除或刷新对应 `.patch` 并同步更新 `scripts/verify-source.sh` 审核清单，绝不静默跳过冲突。
 

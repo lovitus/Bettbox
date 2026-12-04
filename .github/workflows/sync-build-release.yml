@@ -106,7 +106,7 @@ jobs:
 
           shopt -s nullglob
           patches=(../patches/*.patch)
-          [[ "${#patches[@]}" -eq 3 ]] || { echo "Expected 3 patch files, found ${#patches[@]}" >&2; exit 1; }
+          [[ "${#patches[@]}" -eq 5 ]] || { echo "Expected 5 patch files, found ${#patches[@]}" >&2; exit 1; }
           for patch_file in "${patches[@]}"; do
             git am --3way "$patch_file"
           done
@@ -195,8 +195,9 @@ jobs:
           )
           (
             cd source/core/Clash.Meta
-            go test -race -count=1 ./adapter/outboundgroup ./hub/route
+            go test -race -count=1 ./component/easytier/... ./adapter/outboundgroup ./hub/route
             go test -count=1 ./common/convert/... ./adapter/...
+            go test -tags no_easytier -count=1 ./adapter/outbound -run '^$'
             go test -tags with_gvisor ./...
           )
 
@@ -871,7 +872,9 @@ jobs:
                 series: [
                   "mihomo PR #2627 persistent-pin + timeout-node selection guard",
                   "EasyTier / ZeroTier / Tailscale / SOCKS first-class node templates, reference guide, and validation",
-                  "Unmanaged profile node injection into url-test, fallback, and load-balance groups (Issue #690)"
+                  "Unmanaged profile node injection into url-test, fallback, and load-balance groups (Issue #690)",
+                  "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting",
+                  "lovitus/easytier Stealth v1 outer tunnel obfuscation compatibility"
                 ]
               },
               signing: {
@@ -910,11 +913,13 @@ jobs:
               )
 
           notes = textwrap.dedent(f"""\
-          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies three reviewed feature patches:
+          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies five reviewed feature patches:
 
           1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups.
           2. **Mesh & SOCKS Node Templates**: First-class EasyTier, ZeroTier, Tailscale, and SOCKS node creation UI, editable localized templates, configuration reference guide, and validation.
           3. **Auto-Group Node Injection (Issue #690)**: Bind unmanaged profile nodes directly or as landing nodes into `url-test`, `fallback`, and `load-balance` groups with cycle prevention.
+          4. **EasyTier Readiness & Status**: Wait for OSPF peer routes and DHCP IPv4 on cold dials/activations and surface `connect_error` diagnostics while starting.
+          5. **EasyTier Stealth Obfuscation**: Optional `stealth-mode` / `stealth-window-secs` compatibility with `lovitus/easytier` Stealth v1 over TCP and UDP with legacy fallback.
 
           The application's GitHub link, update check, and automatic asset download all point to `lovitus/Bettbox`.
 

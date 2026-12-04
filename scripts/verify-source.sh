@@ -11,6 +11,10 @@ PATCH_SUBJECTS=(
   "feat(nodes): add mesh and socks5 templates, config reference, and validation"
   # 0003-feat-nodes-auto-group-injection.patch
   "feat(nodes): support url-test, fallback, and load-balance group injection"
+  # 0004-feat-easytier-readiness-and-status.patch
+  "feat(easytier): wait for route readiness and surface connect status"
+  # 0005-feat-easytier-stealth-obfs.patch
+  "feat(easytier): add lovitus/easytier stealth v1 tunnel obfuscation"
 )
 BUILDER_LINK_SUBJECT='chore(builder): point updates and releases to lovitus/Bettbox'
 
@@ -43,6 +47,16 @@ PATCHED_FILES=(
   'core/nodes_groups_test.go'
   'lib/views/profiles/node_group_binding.dart'
   'test/views/profiles/edit_node_groups_test.dart'
+  # --- Patch 0004: EasyTier route readiness & overlay connect status ---
+  'core/Clash.Meta/adapter/outbound/easytier.go'
+  'core/Clash.Meta/adapter/outbound/easytier_readiness_test.go'
+  'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go'
+  # --- Patch 0005: lovitus/easytier Stealth v1 tunnel obfuscation ---
+  'core/Clash.Meta/adapter/outbound/easytier_stealth_test.go'
+  'core/Clash.Meta/adapter/outbound/easytier_stub.go'
+  'core/Clash.Meta/component/easytier/platform.go'
+  'core/Clash.Meta/component/easytier/stealth.go'
+  'core/Clash.Meta/component/easytier/stealth_test.go'
   # --- Builder repository link rewrite ---
   'lib/common/constant.dart'
   'lib/views/about.dart'
@@ -70,6 +84,16 @@ FEATURE_ANCHORS=(
   'lib/views/profiles/node_group_binding.dart::underlayChipLabelOf'
   'core/nodes_groups.go::combineGroupFilter'
   'core/nodes_groups.go::canInsertExplicitProxy'
+  # --- Patch 0004: EasyTier readiness & connect_error status anchors ---
+  'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) waitRouteReady('
+  'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) recordConnectError('
+  'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go::result.State = OverlayStarting'
+  # --- Patch 0005: EasyTier Stealth v1 obfuscation anchors ---
+  'core/Clash.Meta/component/easytier/stealth.go::type StealthConfig struct'
+  'core/Clash.Meta/component/easytier/platform.go::func ServicesWithStealth('
+  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"stealth-mode,omitempty"'
+  'core/Clash.Meta/adapter/outbound/easytier.go::func ValidateEasyTierOption('
+  "lib/views/profiles/node_templates_data.dart::key: 'stealth-mode'"
 )
 # ==============================================================================
 
