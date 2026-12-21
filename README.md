@@ -29,14 +29,24 @@ https://github.com/lovitus/Bettbox
 每次构建依次通过以下门禁：
 
 1. **Builder 自检**：运行 `bash -n scripts/*.sh` 与 `python3 -m unittest discover -s tests -v`。
-2. **源码补丁与矩阵门禁（`scripts/verify-source.sh`）**：核对精确提交序列、受审文件白名单、`gofmt`、应用内更新链接、功能锚点、Linux 仅网络 capabilities（上游新增的 `cap_sys_ptrace` 由 `patch-app-links.sh` 移除）、`.fvmrc` 版本以及上游 24 项构建矩阵与 Windows 便携包规则。
-3. **纯净源码归档**：在测试编译污染工作区前生成 `source.tgz`，确保构建矩阵与最终发布的 `patched-source.tar.gz` 完全纯净。
-4. **Go 与 Flutter 自动化测试**：
+2. **上游特性重叠放行门禁（`scripts/check_upstream_drift.py --mode release-gate`）**：在应用补丁前对纯净上游源码做 100% 本地确定性扫描；若上游已原生合入 `0001`–`0007` 中任意特性或破坏已审核锚点，立即失败拦截（fail-closed）并触发构建告警，防止无人值守发布静默叠入重复或冲突逻辑（仅在手动 `workflow_dispatch` 时支持 `skip_overlap_gate=true` 应急跳过）。
+3. **源码补丁与矩阵门禁（`scripts/verify-source.sh`）**：核对精确提交序列、受审文件白名单、`gofmt`、应用内更新链接、功能锚点、Linux 仅网络 capabilities（上游新增的 `cap_sys_ptrace` 由 `patch-app-links.sh` 移除）、`.fvmrc` 版本以及上游 24 项构建矩阵与 Windows 便携包规则。
+4. **纯净源码归档**：在测试编译污染工作区前生成 `source.tgz`，确保构建矩阵与最终发布的 `patched-source.tar.gz` 完全纯净。
+5. **Go 与 Flutter 自动化测试**：
    - `source/core`（默认精简版与 `-tags with_gvisor` Standard 版）单元测试；
    - `source/core/Clash.Meta`（含 `-race` 并发检查与完整树测试）；
    - `dart run intl_utils:generate` 多语言同步校验、Rust `code_forge` 原生库编译、`flutter analyze` 与 `flutter test`。
-5. **全矩阵构建与 Linux 真实安装校验（`scripts/verify-linux-packages.sh`）**：构建全部 24 个目标，并在 GitHub-hosted Linux runner 上实际安装 DEB/RPM，验证 `/usr/share/Bettbox/BettboxCore` 的 `0755:root:root` 权限、`cap_net_bind_service,cap_net_admin,cap_net_raw=ep` capabilities 及 Polkit 规则。
-6. **独立任务签名与全量产物校验（`scripts/validate-release-assets.sh`）**：构建 job 不读取任何签名密钥；仅当 34 个同版号发行文件完整、非空、无多余文件且 `sha256sums.txt`（34 项）与 `SHA256SUMS`（37 项，含源码归档与 `SOURCE_PROVENANCE.json`）严格匹配后，才将草稿 Release 原子公开。
+6. **全矩阵构建与 Linux 真实安装校验（`scripts/verify-linux-packages.sh`）**：构建全部 24 个目标，并在 GitHub-hosted Linux runner 上实际安装 DEB/RPM，验证 `/usr/share/Bettbox/BettboxCore` 的 `0755:root:root` 权限、`cap_net_bind_service,cap_net_admin,cap_net_raw=ep` capabilities 及 Polkit 规则。
+7. **独立任务签名与全量产物校验（`scripts/validate-release-assets.sh`）**：构建 job 不读取任何签名密钥；仅当 34 个同版号发行文件完整、非空、无多余文件且 `sha256sums.txt`（34 项）与 `SHA256SUMS`（37 项，含源码归档与 `SOURCE_PROVENANCE.json`）严格匹配后，才将草稿 Release 原子公开。
+
+### 上游漂移与特性重叠周检（`check-upstream-drift.yml`）
+
+每周一 UTC 定时工作流（`check-upstream-drift.yml`，亦支持 `workflow_dispatch` 手动触发）自动浅克隆 `appshubcc/Bettbox@main` 与稀疏克隆 `MetaCubeX/mihomo@Meta`，运行 `scripts/check_upstream_drift.py --mode full`：
+
+- 扫描 `appshubcc/Bettbox@main` 是否已原生合入 `0001`–`0007` 补丁功能或改动关键锚点；
+- 在临时副本中预演全部 7 个补丁、`patch-app-links.sh` 与 `verify-source.sh`，提前数周捕获即将影响下一正式版的冲突；
+- 检查 `MetaCubeX/mihomo@Meta`（及 PR #2627 状态）是否合入 `persistent-pin` / SOCKS 分享链接或重构了关键函数；
+- 将结构化报告输出至 Job Summary，并通过单一去重 Issue（`[automation] Upstream drift / patch overlap detected`）持续追踪漂移，在问题恢复后自动关闭。
 
 ## 构建矩阵（24 项 -> 34 个发行文件）
 

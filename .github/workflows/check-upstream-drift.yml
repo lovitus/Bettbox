@@ -1,0 +1,146 @@
+name: Check upstream drift and patch overlap
+
+on:
+  schedule:
+    # Weekly Monday 03:17 UTC early-warning check against Bettbox@main and mihomo@Meta.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      bettbox_ref:
+        description: Upstream appshubcc/Bettbox branch or tag to check (default main)
+        required: false
+        type: string
+        default: main
+
+concurrency:
+  group: bettbox-check-upstream-drift-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  check-drift:
+    name: Audit upstream drift and semantic overlap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out trusted builder
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Go for verify-source gofmt check
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+
+      - name: Shallow-clone appshubcc/Bettbox and sparse-clone MetaCubeX/mihomo
+        shell: bash
+        env:
+          BETTBOX_REF: ${{ inputs.bettbox_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          bettbox_dir="$RUNNER_TEMP/bettbox"
+          mihomo_dir="$RUNNER_TEMP/mihomo"
+          rm -rf "$bettbox_dir" "$mihomo_dir"
+
+          git init -q "$bettbox_dir"
+          git -C "$bettbox_dir" remote add origin https://github.com/appshubcc/Bettbox.git
+          git -C "$bettbox_dir" fetch --depth=1 origin "$BETTBOX_REF"
+          git -C "$bettbox_dir" checkout --detach FETCH_HEAD
+
+          # Fetch reviewed patch base commits for 3-way dry-run apply (v1.20.3 for 0001, v1.20.5 for 0002-0007).
+          missing_bases=()
+          for base_sha in \
+            a8c275d9f02244dba7d959c759a7333030e857fa \
+            1424c8088f5a5ab8b460439f0d6421bc9a263ca1; do
+            if ! git -C "$bettbox_dir" cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              missing_bases+=("$base_sha")
+            fi
+          done
+          if (( ${#missing_bases[@]} > 0 )); then
+            git -C "$bettbox_dir" fetch --no-tags --depth=1 origin "${missing_bases[@]}"
+          fi
+
+          git clone --depth=1 --filter=blob:none --sparse --branch Meta \
+            https://github.com/MetaCubeX/mihomo.git "$mihomo_dir"
+          git -C "$mihomo_dir" sparse-checkout set adapter/outboundgroup hub/route common/convert
+
+      - name: Run upstream drift and semantic-overlap check
+        id: drift
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BETTBOX_REF: ${{ inputs.bettbox_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          report_md="$RUNNER_TEMP/drift-report.md"
+          report_json="$RUNNER_TEMP/drift-report.json"
+
+          python3 scripts/check_upstream_drift.py \
+            --mode full \
+            --bettbox-dir "$RUNNER_TEMP/bettbox" \
+            --bettbox-ref "$BETTBOX_REF" \
+            --mihomo-dir "$RUNNER_TEMP/mihomo" \
+            --output-md "$report_md" \
+            --json-output "$report_json"
+
+          cat "$report_md" >> "$GITHUB_STEP_SUMMARY"
+
+          python3 - "$report_json" >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print(f"actionable={str(bool(data['actionable'])).lower()}")
+          print(f"actionable_bettbox={str(bool(data['actionable_bettbox'])).lower()}")
+          print(f"actionable_mihomo={str(bool(data['actionable_mihomo'])).lower()}")
+          PY
+
+      - name: Sync deduplicated GitHub drift issue
+        if: github.ref == 'refs/heads/main' && (inputs.bettbox_ref == '' || inputs.bettbox_ref == 'main')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTIONABLE: ${{ steps.drift.outputs.actionable }}
+        run: |
+          set -euo pipefail
+          title='[automation] Upstream drift / patch overlap detected'
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          has_issues="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues' 2>/dev/null || echo false)"
+          if [[ "$has_issues" != 'true' ]]; then
+            echo "::warning::GitHub Issues are disabled on $GITHUB_REPOSITORY; skipping drift issue sync."
+            exit 0
+          fi
+
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json number,title \
+            --jq '.[] | select(.title == "[automation] Upstream drift / patch overlap detected") | .number' | head -n 1)"
+
+          if [[ "$ACTIONABLE" == 'true' ]]; then
+            body_file="$RUNNER_TEMP/drift-issue-body.md"
+            {
+              cat "$RUNNER_TEMP/drift-report.md"
+              printf '\n---\nRun: %s\n' "$run_url"
+            } > "$body_file"
+            if [[ -n "$issue" ]]; then
+              gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
+            fi
+          elif [[ -n "$issue" ]]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" \
+              --comment "Recovered: upstream drift / overlap check is clean in ${run_url}."
+          fi
+
+      - name: Fail check run on actionable drift or overlap
+        if: steps.drift.outputs.actionable == 'true'
+        shell: bash
+        run: |
+          echo "::error::Actionable upstream drift or patch overlap detected. See the Job Summary and issue '[automation] Upstream drift / patch overlap detected' for details."
+          exit 1

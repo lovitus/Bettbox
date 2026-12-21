@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_overlap_gate:
+        description: Bypass the pre-patch upstream semantic-overlap release-gate (manual escape hatch only)
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: bettbox-release
@@ -82,6 +87,7 @@ jobs:
         env:
           UPSTREAM_TAG: ${{ steps.resolve.outputs.tag }}
           PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+          SKIP_OVERLAP_GATE: ${{ inputs.skip_overlap_gate || false }}
         run: |
           set -euo pipefail
           git init -q source
@@ -118,6 +124,12 @@ jobs:
           shopt -s nullglob
           patches=(../patches/*.patch)
           [[ "${#patches[@]}" -eq 7 ]] || { echo "Expected 7 patch files, found ${#patches[@]}" >&2; exit 1; }
+          if [[ "${SKIP_OVERLAP_GATE:-false}" != true ]]; then
+            # Fail closed if upstream natively adopted any patch's feature or broke reviewed anchors.
+            (cd .. && python3 scripts/check_upstream_drift.py --mode release-gate --pristine-dir source --bettbox-ref "$UPSTREAM_TAG")
+          else
+            echo "::warning::Skipping upstream overlap release-gate because skip_overlap_gate=true."
+          fi
           # Adapts only reviewed upstream routing changes around 0001, then git am --3way the rest.
           python3 ../scripts/apply-upstream-patches.py
 
