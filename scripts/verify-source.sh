@@ -17,6 +17,8 @@ PATCH_SUBJECTS=(
   "feat(nodes): add underlay-only mode, group type badges, and local front proxy chips"
   # 0006-feat-easytier-readiness-and-status.patch
   "feat(easytier): wait for route readiness and surface connect status"
+  # 0007-feat-easytier-relay-control.patch
+  "feat(easytier): expose native disable-relay-data, disable-relay-kcp, and relay-network-whitelist flags"
 )
 BUILDER_LINK_SUBJECT='chore(builder): point updates and releases to lovitus/Bettbox'
 
@@ -55,6 +57,11 @@ PATCHED_FILES=(
   'core/Clash.Meta/adapter/outbound/easytier.go'
   'core/Clash.Meta/adapter/outbound/easytier_readiness_test.go'
   'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go'
+  # --- Patch 0007: EasyTier native relay-control flags (also easytier.go, node_templates_*) ---
+  'core/Clash.Meta/adapter/outbound/easytier_relay_test.go'
+  'core/Clash.Meta/adapter/outbound/easytier_stub.go'
+  'core/Clash.Meta/component/easytier/toml.go'
+  'core/Clash.Meta/component/easytier/toml_relay_test.go'
   # --- Builder repository link rewrite ---
   'lib/common/constant.dart'
   'lib/views/about.dart'
@@ -98,6 +105,17 @@ FEATURE_ANCHORS=(
   'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) waitRouteReady('
   'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) recordConnectError('
   'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go::result.State = OverlayStarting'
+  # --- Patch 0007: EasyTier native relay-control flags anchors ---
+  'core/Clash.Meta/component/easytier/toml.go::writeOptionalBoolField(&encoded, "disable_relay_data", c.DisableRelayData)'
+  'core/Clash.Meta/component/easytier/toml.go::writeOptionalBoolField(&encoded, "disable_relay_kcp", c.DisableRelayKCP)'
+  'core/Clash.Meta/component/easytier/toml.go::writeOptionalStringField(&encoded, "relay_network_whitelist", c.RelayNetworkWhitelist)'
+  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"disable-relay-data,omitempty"'
+  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"disable-relay-kcp,omitempty"'
+  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"relay-network-whitelist,omitempty"'
+  'core/Clash.Meta/adapter/outbound/easytier_stub.go::proxy:"relay-network-whitelist,omitempty"'
+  "lib/views/profiles/node_templates_data.dart::key: 'disable-relay-data'"
+  "lib/views/profiles/node_templates_data.dart::key: 'disable-relay-kcp'"
+  "lib/views/profiles/node_templates_data.dart::key: 'relay-network-whitelist'"
 )
 # ==============================================================================
 

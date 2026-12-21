@@ -1,0 +1,428 @@
+From 598e0046720ca9b137ef93107a87d217582db282 Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:30:57 +0800
+Subject: [PATCH] feat(easytier): expose native disable-relay-data,
+ disable-relay-kcp, and relay-network-whitelist flags
+
+Expose EasyTier's native [flags] relay-control options (disable_relay_data, disable_relay_kcp, relay_network_whitelist) in structured TOML rendering, EasyTierOption/stub YAML decoding, and the node editor field reference, with Go unit/WASM-runtime and Flutter tests.
+---
+ core/Clash.Meta/adapter/outbound/easytier.go  |   8 +
+ .../adapter/outbound/easytier_relay_test.go   | 187 ++++++++++++++++++
+ .../adapter/outbound/easytier_stub.go         |   4 +
+ core/Clash.Meta/component/easytier/toml.go    |  13 ++
+ .../component/easytier/toml_relay_test.go     |  70 +++++++
+ lib/views/profiles/node_templates_data.dart   |  24 +++
+ test/views/profiles/node_templates_test.dart  |  12 ++
+ 7 files changed, 318 insertions(+)
+ create mode 100644 core/Clash.Meta/adapter/outbound/easytier_relay_test.go
+ create mode 100644 core/Clash.Meta/component/easytier/toml_relay_test.go
+
+diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
+index cf4f3d6..d9d3442 100644
+--- a/core/Clash.Meta/adapter/outbound/easytier.go
++++ b/core/Clash.Meta/adapter/outbound/easytier.go
+@@ -102,6 +102,10 @@ type EasyTierOption struct {
+ 	SecureMode          *bool    `proxy:"secure-mode,omitempty"`
+ 	LocalPrivateKey     string   `proxy:"local-private-key,omitempty"`
+ 	LocalPublicKey      string   `proxy:"local-public-key,omitempty"`
++
++	DisableRelayData      *bool   `proxy:"disable-relay-data,omitempty"`
++	DisableRelayKCP       *bool   `proxy:"disable-relay-kcp,omitempty"`
++	RelayNetworkWhitelist *string `proxy:"relay-network-whitelist,omitempty"`
+ }
+ 
+ func (o EasyTierOption) structuredConfig() easytier.Config {
+@@ -138,6 +142,10 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
+ 		SecureMode:          o.SecureMode,
+ 		LocalPrivateKey:     o.LocalPrivateKey,
+ 		LocalPublicKey:      o.LocalPublicKey,
++
++		DisableRelayData:      o.DisableRelayData,
++		DisableRelayKCP:       o.DisableRelayKCP,
++		RelayNetworkWhitelist: o.RelayNetworkWhitelist,
+ 	}
+ }
+ 
+diff --git a/core/Clash.Meta/adapter/outbound/easytier_relay_test.go b/core/Clash.Meta/adapter/outbound/easytier_relay_test.go
+new file mode 100644
+index 0000000..9b25016
+--- /dev/null
++++ b/core/Clash.Meta/adapter/outbound/easytier_relay_test.go
+@@ -0,0 +1,187 @@
++//go:build !no_easytier
++
++package outbound
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/structure"
++	"github.com/metacubex/mihomo/component/easytier"
++
++	corehost "github.com/easytier/easytier/easytier-go"
++	"go.yaml.in/yaml/v3"
++)
++
++func decodeEasyTierYAML(t *testing.T, raw string) *EasyTier {
++	t.Helper()
++	var mapping map[string]any
++	if err := yaml.Unmarshal([]byte(raw), &mapping); err != nil {
++		t.Fatalf("yaml.Unmarshal: %v", err)
++	}
++	decoder := structure.NewDecoder(structure.Option{
++		TagName:          "proxy",
++		WeaklyTypedInput: true,
++		KeyReplacer:      structure.DefaultKeyReplacer,
++	})
++	opt := &EasyTierOption{}
++	if err := decoder.Decode(mapping, opt); err != nil {
++		t.Fatalf("decoder.Decode: %v", err)
++	}
++	et, err := NewEasyTier(*opt)
++	if err != nil {
++		t.Fatalf("NewEasyTier: %v", err)
++	}
++	t.Cleanup(func() {
++		_ = et.Close()
++	})
++	return et
++}
++
++func TestEasyTierRelayOptionsYAMLDecode(t *testing.T) {
++	t.Run("omitted leaves defaults untouched", func(t *testing.T) {
++		et := decodeEasyTierYAML(t, `
++name: et-default
++type: easytier
++network-name: mesh-default
++network-secret: secret
++peers:
++  - tcp://127.0.0.1:1
++`)
++		if et.option.DisableRelayData != nil {
++			t.Fatalf("expected nil DisableRelayData, got %v", *et.option.DisableRelayData)
++		}
++		if et.option.DisableRelayKCP != nil {
++			t.Fatalf("expected nil DisableRelayKCP, got %v", *et.option.DisableRelayKCP)
++		}
++		if et.option.RelayNetworkWhitelist != nil {
++			t.Fatalf("expected nil RelayNetworkWhitelist, got %q", *et.option.RelayNetworkWhitelist)
++		}
++		for _, key := range []string{"disable_relay_data", "disable_relay_kcp", "relay_network_whitelist"} {
++			if strings.Contains(et.configTOML, key) {
++				t.Fatalf("expected %s omitted from configTOML:\n%s", key, et.configTOML)
++			}
++		}
++	})
++
++	t.Run("disable relay and empty whitelist", func(t *testing.T) {
++		et := decodeEasyTierYAML(t, `
++name: et-no-relay
++type: easytier
++network-name: mesh-no-relay
++network-secret: secret
++peers:
++  - tcp://127.0.0.1:1
++disable-relay-data: true
++disable-relay-kcp: true
++relay-network-whitelist: ""
++`)
++		if et.option.DisableRelayData == nil || !*et.option.DisableRelayData {
++			t.Fatalf("expected DisableRelayData=true, got %v", et.option.DisableRelayData)
++		}
++		if et.option.DisableRelayKCP == nil || !*et.option.DisableRelayKCP {
++			t.Fatalf("expected DisableRelayKCP=true, got %v", et.option.DisableRelayKCP)
++		}
++		if et.option.RelayNetworkWhitelist == nil || *et.option.RelayNetworkWhitelist != "" {
++			t.Fatalf("expected RelayNetworkWhitelist=\"\", got %v", et.option.RelayNetworkWhitelist)
++		}
++		for _, want := range []string{
++			"disable_relay_data = true",
++			"disable_relay_kcp = true",
++			`relay_network_whitelist = ""`,
++		} {
++			if !strings.Contains(et.configTOML, want) {
++				t.Fatalf("missing %q in configTOML:\n%s", want, et.configTOML)
++			}
++		}
++	})
++
++	t.Run("non-empty whitelist", func(t *testing.T) {
++		et := decodeEasyTierYAML(t, `
++name: et-whitelist
++type: easytier
++network-name: mesh-whitelist
++network-secret: secret
++peers:
++  - tcp://127.0.0.1:1
++relay-network-whitelist: "mesh-a mesh-b"
++`)
++		if et.option.RelayNetworkWhitelist == nil || *et.option.RelayNetworkWhitelist != "mesh-a mesh-b" {
++			t.Fatalf("unexpected RelayNetworkWhitelist: %v", et.option.RelayNetworkWhitelist)
++		}
++		if !strings.Contains(et.configTOML, `relay_network_whitelist = "mesh-a mesh-b"`) {
++			t.Fatalf("missing non-empty whitelist in configTOML:\n%s", et.configTOML)
++		}
++	})
++}
++
++func TestEasyTierRelayFlagsRuntimeBoot(t *testing.T) {
++	et := decodeEasyTierYAML(t, `
++name: et-relay-boot
++type: easytier
++network-name: mesh-relay-boot
++network-secret: secret
++ipv4: "10.144.0.99/24"
++dhcp: false
++no-listener: true
++peers:
++  - tcp://127.0.0.1:1
++disable-relay-data: true
++disable-relay-kcp: true
++relay-network-whitelist: ""
++`)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++
++	host, err := corehost.New(ctx, corehost.Options{
++		Platform: easytier.Services(et.dialer),
++	})
++	if err != nil {
++		t.Fatalf("corehost.New: %v", err)
++	}
++	defer func() {
++		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer closeCancel()
++		_ = host.Close(closeCtx)
++	}()
++
++	instance, err := host.CreateInstanceTOML(ctx, et.Name(), "", et.configTOML)
++	if err != nil {
++		t.Fatalf("CreateInstanceTOML rejected relay flags: %v\nTOML:\n%s", err, et.configTOML)
++	}
++	defer func() {
++		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer closeCancel()
++		_ = instance.Close(closeCtx)
++	}()
++
++	if err := instance.Start(ctx); err != nil {
++		t.Fatalf("instance.Start failed with relay flags: %v", err)
++	}
++
++	info, err := instance.ShowNodeInfo(ctx)
++	if err != nil {
++		t.Fatalf("ShowNodeInfo: %v", err)
++	}
++	if info == nil {
++		t.Fatal("expected non-nil NodeInfo")
++	}
++	ff := info.GetFeatureFlag()
++	if ff == nil {
++		t.Fatal("expected non-nil FeatureFlag in NodeInfo")
++	}
++	if !ff.GetAvoidRelayData() {
++		t.Fatalf("expected FeatureFlag.AvoidRelayData=true when disable_relay_data=true, got false (config:\n%s)", info.GetConfig())
++	}
++	if !ff.GetNoRelayKcp() {
++		t.Fatalf("expected FeatureFlag.NoRelayKcp=true when disable_relay_kcp=true, got false (config:\n%s)", info.GetConfig())
++	}
++	if cfg := info.GetConfig(); !strings.Contains(cfg, "disable_relay_data = true") ||
++		!strings.Contains(cfg, "disable_relay_kcp = true") ||
++		!strings.Contains(cfg, `relay_network_whitelist = ""`) {
++		t.Fatalf("unexpected live NodeInfo.Config:\n%s", cfg)
++	}
++}
+diff --git a/core/Clash.Meta/adapter/outbound/easytier_stub.go b/core/Clash.Meta/adapter/outbound/easytier_stub.go
+index 4371cf7..ef40ce1 100644
+--- a/core/Clash.Meta/adapter/outbound/easytier_stub.go
++++ b/core/Clash.Meta/adapter/outbound/easytier_stub.go
+@@ -41,6 +41,10 @@ type EasyTierOption struct {
+ 	SecureMode          *bool    `proxy:"secure-mode,omitempty"`
+ 	LocalPrivateKey     string   `proxy:"local-private-key,omitempty"`
+ 	LocalPublicKey      string   `proxy:"local-public-key,omitempty"`
++
++	DisableRelayData      *bool   `proxy:"disable-relay-data,omitempty"`
++	DisableRelayKCP       *bool   `proxy:"disable-relay-kcp,omitempty"`
++	RelayNetworkWhitelist *string `proxy:"relay-network-whitelist,omitempty"`
+ }
+ 
+ func NewEasyTier(EasyTierOption) (*EasyTier, error) {
+diff --git a/core/Clash.Meta/component/easytier/toml.go b/core/Clash.Meta/component/easytier/toml.go
+index 604b4f0..469eb20 100644
+--- a/core/Clash.Meta/component/easytier/toml.go
++++ b/core/Clash.Meta/component/easytier/toml.go
+@@ -44,6 +44,10 @@ type Config struct {
+ 	SecureMode          *bool
+ 	LocalPrivateKey     string
+ 	LocalPublicKey      string
++
++	DisableRelayData      *bool
++	DisableRelayKCP       *bool
++	RelayNetworkWhitelist *string
+ }
+ 
+ // Peer is one EasyTier [[peer]] table after URI query parameters are extracted.
+@@ -246,6 +250,9 @@ func (c Config) RenderTOML() (string, error) {
+ 	if c.TLDDNSZone != "" {
+ 		writeTOMLStringField(&encoded, "tld_dns_zone", c.TLDDNSZone)
+ 	}
++	writeOptionalBoolField(&encoded, "disable_relay_data", c.DisableRelayData)
++	writeOptionalBoolField(&encoded, "disable_relay_kcp", c.DisableRelayKCP)
++	writeOptionalStringField(&encoded, "relay_network_whitelist", c.RelayNetworkWhitelist)
+ 	return encoded.String(), nil
+ }
+ 
+@@ -349,6 +356,12 @@ func writeOptionalBoolField(encoded *strings.Builder, name string, value *bool)
+ 	}
+ }
+ 
++func writeOptionalStringField(encoded *strings.Builder, name string, value *string) {
++	if value != nil {
++		writeTOMLStringField(encoded, name, *value)
++	}
++}
++
+ func writeTOMLStringField(encoded *strings.Builder, name string, value string) {
+ 	fmt.Fprintf(encoded, "%s = %s\n", name, quoteTOMLString(value))
+ }
+diff --git a/core/Clash.Meta/component/easytier/toml_relay_test.go b/core/Clash.Meta/component/easytier/toml_relay_test.go
+new file mode 100644
+index 0000000..cac99d7
+--- /dev/null
++++ b/core/Clash.Meta/component/easytier/toml_relay_test.go
+@@ -0,0 +1,70 @@
++package easytier
++
++import (
++	"strings"
++	"testing"
++)
++
++func stringPtr(v string) *string { return &v }
++
++func TestRenderTOMLRelayFlagsOmittedByDefault(t *testing.T) {
++	toml, err := Config{
++		NetworkName:   "example",
++		NetworkSecret: "secret",
++		Peers:         peers("tcp://192.0.2.10:11010"),
++	}.RenderTOML()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, key := range []string{"disable_relay_data", "disable_relay_kcp", "relay_network_whitelist"} {
++		if strings.Contains(toml, key) {
++			t.Fatalf("expected %s to be omitted when nil:\n%s", key, toml)
++		}
++	}
++}
++
++func TestRenderTOMLRelayFlagsEnabledAndEmptyWhitelist(t *testing.T) {
++	toml, err := Config{
++		NetworkName:           "example",
++		NetworkSecret:         "secret",
++		Peers:                 peers("tcp://192.0.2.10:11010"),
++		DisableRelayData:      boolPtr(true),
++		DisableRelayKCP:       boolPtr(true),
++		RelayNetworkWhitelist: stringPtr(""),
++	}.RenderTOML()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, want := range []string{
++		"disable_relay_data = true",
++		"disable_relay_kcp = true",
++		`relay_network_whitelist = ""`,
++	} {
++		if !strings.Contains(toml, want) {
++			t.Fatalf("missing %q in TOML:\n%s", want, toml)
++		}
++	}
++}
++
++func TestRenderTOMLRelayFlagsFalseAndNonEmptyWhitelist(t *testing.T) {
++	toml, err := Config{
++		NetworkName:           "example",
++		NetworkSecret:         "secret",
++		Peers:                 peers("tcp://192.0.2.10:11010"),
++		DisableRelayData:      boolPtr(false),
++		DisableRelayKCP:       boolPtr(false),
++		RelayNetworkWhitelist: stringPtr("mesh-a mesh-b"),
++	}.RenderTOML()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, want := range []string{
++		"disable_relay_data = false",
++		"disable_relay_kcp = false",
++		`relay_network_whitelist = "mesh-a mesh-b"`,
++	} {
++		if !strings.Contains(toml, want) {
++			t.Fatalf("missing %q in TOML:\n%s", want, toml)
++		}
++	}
++}
+diff --git a/lib/views/profiles/node_templates_data.dart b/lib/views/profiles/node_templates_data.dart
+index 0417b11..57948d3 100644
+--- a/lib/views/profiles/node_templates_data.dart
++++ b/lib/views/profiles/node_templates_data.dart
+@@ -656,6 +656,30 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+       descEn: 'Disable automatic P2P hole-punching and use configured links/relays only.',
+       snippet: 'disable-p2p: true',
+     ),
++    const NodeFieldSpec(
++      key: 'disable-relay-data',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '避免为同网内其他对端中继转发数据流量，仅转发信令（适合移动端或低带宽设备）。',
++      descEn: 'Avoid relaying data packets for other peers in the mesh while keeping signaling (useful on mobile or metered links).',
++      snippet: 'disable-relay-data: true',
++    ),
++    const NodeFieldSpec(
++      key: 'disable-relay-kcp',
++      category: NodeReferenceCategory.network,
++      typeHint: 'bool',
++      descZh: '禁止本机为其他对端中继转发 KCP 代理流量。',
++      descEn: 'Refuse relaying KCP proxy traffic for other peers.',
++      snippet: 'disable-relay-kcp: true',
++    ),
++    const NodeFieldSpec(
++      key: 'relay-network-whitelist',
++      category: NodeReferenceCategory.network,
++      typeHint: 'string (space-separated)',
++      descZh: '允许中继转发的外部网络名白名单（空格分隔，支持通配符）；设为空字符串 "" 可完全禁止为外部网络中继，省略则保持 EasyTier 默认行为。',
++      descEn: 'Space-separated wildcard whitelist of foreign networks allowed to relay through this node; set to "" to block all foreign-network relay, or omit for EasyTier default.',
++      snippet: 'relay-network-whitelist: ""',
++    ),
+     const NodeFieldSpec(
+       key: 'mtu',
+       category: NodeReferenceCategory.network,
+diff --git a/test/views/profiles/node_templates_test.dart b/test/views/profiles/node_templates_test.dart
+index 505b7be..a42fae0 100644
+--- a/test/views/profiles/node_templates_test.dart
++++ b/test/views/profiles/node_templates_test.dart
+@@ -94,6 +94,18 @@ void main() {
+         }
+       }
+     });
++
++    test('EasyTier field reference exposes native relay-control flags', () {
++      final byKey = {
++        for (final field in easytierProtocolSpec.fields) field.key: field,
++      };
++      expect(byKey['disable-relay-data']?.snippet, 'disable-relay-data: true');
++      expect(byKey['disable-relay-kcp']?.snippet, 'disable-relay-kcp: true');
++      expect(
++        byKey['relay-network-whitelist']?.snippet,
++        'relay-network-whitelist: ""',
++      );
++    });
+   });
+ 
+   group('AddNodeView WARP-tier protocol entries', () {
+-- 
+2.47.0.windows.2
+

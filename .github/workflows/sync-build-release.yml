@@ -102,7 +102,7 @@ jobs:
           git config user.email 'actions@users.noreply.github.com'
 
           # Keep the reviewed base blobs available for git am --3way on shallow clones:
-          # v1.20.3 for 0001 (kept byte-identical) and v1.20.5 for the rebased 0002-0006.
+          # v1.20.3 for 0001 (kept byte-identical) and v1.20.5 for the rebased 0002-0007.
           missing_bases=()
           for base_sha in \
             a8c275d9f02244dba7d959c759a7333030e857fa \
@@ -117,7 +117,7 @@ jobs:
 
           shopt -s nullglob
           patches=(../patches/*.patch)
-          [[ "${#patches[@]}" -eq 6 ]] || { echo "Expected 6 patch files, found ${#patches[@]}" >&2; exit 1; }
+          [[ "${#patches[@]}" -eq 7 ]] || { echo "Expected 7 patch files, found ${#patches[@]}" >&2; exit 1; }
           # Adapts only reviewed upstream routing changes around 0001, then git am --3way the rest.
           python3 ../scripts/apply-upstream-patches.py
 
@@ -208,7 +208,7 @@ jobs:
             cd source/core/Clash.Meta
             go test -race -count=1 ./adapter/outboundgroup ./hub/route
             go test -race -count=1 -run 'ConnectError|WaitRouteReady' ./adapter/outbound
-            go test -count=1 ./common/convert/... ./adapter/...
+            go test -count=1 ./common/convert/... ./component/easytier/... ./adapter/...
             go test -tags no_easytier -count=1 ./adapter/outbound -run '^$'
             go test -tags with_gvisor ./...
           )
@@ -950,7 +950,8 @@ jobs:
                   "EasyTier / ZeroTier / Tailscale / SOCKS protocol templates and configuration reference",
                   "Node injection guards for provider dialer cycles, filtered groups, and provider name collisions",
                   "Underlay-only node mode, group type badges, and local front proxy chips with cycle prevention",
-                  "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting"
+                  "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting",
+                  "EasyTier native relay-control flags (disable-relay-data, disable-relay-kcp, relay-network-whitelist)"
                 ]
               },
               signing: {
@@ -989,7 +990,7 @@ jobs:
               )
 
           notes = textwrap.dedent(f"""\
-          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies six reviewed feature patches:
+          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies seven reviewed feature patches:
 
           1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups, keeping upstream SmartPick and `keep-fixed` behaviour.
           2. **SOCKS Share Links**: Import `socks5://`, `socks5s://` / `socks5+tls://`, and Telegram SOCKS links, export SOCKS5 links with TLS options, ignore commented lines, and validate SOCKS nodes.
@@ -997,6 +998,7 @@ jobs:
           4. **Injection Guards**: Core-side protection against front-proxy cycles through proxy providers, exact-name binding into filtered or include-all groups, and provider name collisions.
           5. **Underlay Mode & Local Fronts**: "Underlay / Front only" binding, group type badges, and one-tap local front proxy chips for unmanaged and scripted profiles, with cycle prevention.
           6. **EasyTier Readiness & Status**: Wait for OSPF peer routes and DHCP IPv4 on cold dials/activations and surface `connect_error` diagnostics while starting.
+          7. **EasyTier Relay Controls**: Expose native `disable-relay-data`, `disable-relay-kcp`, and `relay-network-whitelist` flags in EasyTier outbounds and the node editor field reference.
 
           The application's GitHub link, update check, and automatic asset download all point to `lovitus/Bettbox`.
 
