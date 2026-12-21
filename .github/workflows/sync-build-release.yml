@@ -426,6 +426,8 @@ jobs:
           systemProp.org.gradle.internal.repository.initial.backoff=2000
           EOF
           cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          import org.gradle.api.initialization.resolve.RepositoriesMode
+
           def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
           def redirect = { RepositoryHandler repositories ->
               repositories.withType(MavenArtifactRepository).configureEach { repo ->
@@ -435,17 +437,57 @@ jobs:
                   }
               }
           }
+          def prependMirror = { RepositoryHandler repositories, boolean addPortalIfEmpty = false ->
+              def wasEmpty = repositories.isEmpty()
+              def mirrorRepo = repositories.find { repo ->
+                  repo instanceof MavenArtifactRepository && repo.name == 'GoogleMavenCentralMirror'
+              }
+              if (mirrorRepo == null) {
+                  mirrorRepo = repositories.maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = mirror
+                  }
+              }
+              if (repositories.indexOf(mirrorRepo) != 0) {
+                  repositories.remove(mirrorRepo)
+                  repositories.addFirst(mirrorRepo)
+              }
+              if (addPortalIfEmpty && wasEmpty) {
+                  repositories.gradlePluginPortal()
+              }
+          }
+          def allowProjectRepoPrepend = new IdentityHashMap<Object, Boolean>()
+
           beforeSettings { settings ->
+              redirect(settings.buildscript.repositories)
+              prependMirror(settings.buildscript.repositories, false)
               redirect(settings.pluginManagement.repositories)
               redirect(settings.dependencyResolutionManagement.repositories)
           }
           settingsEvaluated { settings ->
+              redirect(settings.buildscript.repositories)
+              prependMirror(settings.buildscript.repositories, false)
               redirect(settings.pluginManagement.repositories)
+              prependMirror(settings.pluginManagement.repositories, true)
               redirect(settings.dependencyResolutionManagement.repositories)
+              if (!settings.dependencyResolutionManagement.repositories.isEmpty()) {
+                  prependMirror(settings.dependencyResolutionManagement.repositories, false)
+              }
+              def mode = settings.dependencyResolutionManagement.repositoriesMode.get()
+              allowProjectRepoPrepend.put(settings.gradle, mode == RepositoriesMode.PREFER_PROJECT)
           }
           beforeProject { project ->
               redirect(project.buildscript.repositories)
+              prependMirror(project.buildscript.repositories, false)
               redirect(project.repositories)
+          }
+          afterProject { project ->
+              if (!project.buildscript.repositories.isEmpty()) {
+                  prependMirror(project.buildscript.repositories, false)
+              }
+              if (allowProjectRepoPrepend.getOrDefault(project.gradle, true) && !project.repositories.isEmpty()) {
+                  prependMirror(project.repositories, false)
+              }
           }
           EOF
 
