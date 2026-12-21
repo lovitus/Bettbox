@@ -1,0 +1,1483 @@
+From d609e5521476a01a0912cb98056c8018f5dfa45b Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:04:28 +0800
+Subject: [PATCH] feat(nodes): add underlay-only mode, group type badges, and
+ local front proxy chips
+
+Unmanaged and scripted profile bindings get an explicit underlay / front-only chip, url-test, fallback, and load-balance badges, an always-visible group editor, one-tap local front proxy chips, and transitive front-proxy cycle guards that also sanitize the saved per-profile or global script binding. Overlay nodes default to underlay-only when added, and node cards show the underlay tag without a false missing-front warning when the front is an active local node.
+---
+ lib/views/profiles/edit_node.dart             | 231 ++++--
+ lib/views/profiles/node_group_binding.dart    | 239 ++++++
+ lib/views/profiles/nodes.dart                 |  57 +-
+ .../views/profiles/edit_node_groups_test.dart | 702 ++++++++++++++++++
+ 4 files changed, 1179 insertions(+), 50 deletions(-)
+ create mode 100644 lib/views/profiles/node_group_binding.dart
+ create mode 100644 test/views/profiles/edit_node_groups_test.dart
+
+diff --git a/lib/views/profiles/edit_node.dart b/lib/views/profiles/edit_node.dart
+index 96762019..2d88230a 100644
+--- a/lib/views/profiles/edit_node.dart
++++ b/lib/views/profiles/edit_node.dart
+@@ -12,6 +12,7 @@ import 'package:bett_box/widgets/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
++import 'node_group_binding.dart';
+ import 'nodes.dart';
+ import 'overlay_status.dart';
+ import 'script_options.dart';
+@@ -29,6 +30,7 @@ const _unpickableGroups = {'自动选择', managedAnchorGroup};
+ 
+ class _Pick extends StatelessWidget {
+   final String label;
++  final String? badge;
+   final bool selected;
+   final bool exclusive;
+   final bool checkable;
+@@ -36,6 +38,7 @@ class _Pick extends StatelessWidget {
+ 
+   const _Pick({
+     required this.label,
++    this.badge,
+     required this.selected,
+     required this.onTap,
+     this.exclusive = false,
+@@ -45,6 +48,12 @@ class _Pick extends StatelessWidget {
+   @override
+   Widget build(BuildContext context) {
+     final scheme = context.colorScheme;
++    final foreground = selected ? scheme.primary : scheme.onSurfaceVariant;
++    final badge = this.badge;
++    final labelWidget = EmojiText(
++      label,
++      style: context.textTheme.labelLarge?.copyWith(color: foreground),
++    );
+     return Material(
+       color: selected
+           ? scheme.primary.withValues(alpha: 0.14)
+@@ -59,12 +68,21 @@ class _Pick extends StatelessWidget {
+           inMutuallyExclusiveGroup: exclusive,
+           child: Padding(
+             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+-            child: EmojiText(
+-              label,
+-              style: context.textTheme.labelLarge?.copyWith(
+-                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+-              ),
+-            ),
++            child: badge == null
++                ? labelWidget
++                : Row(
++                    mainAxisSize: MainAxisSize.min,
++                    children: [
++                      Flexible(child: labelWidget),
++                      const SizedBox(width: 6),
++                      Text(
++                        badge,
++                        style: context.textTheme.labelSmall?.copyWith(
++                          color: foreground.withValues(alpha: 0.72),
++                        ),
++                      ),
++                    ],
++                  ),
+           ),
+         ),
+       ),
+@@ -76,6 +94,8 @@ class _BindingEditor extends StatelessWidget {
+   final NodeBinding binding;
+   final List<String> fronts;
+   final List<String> groups;
++  final Map<String, String> badges;
++  final Set<String> blockedGroups;
+   final String? tip;
+   final String? warning;
+   final bool landing;
+@@ -88,6 +108,8 @@ class _BindingEditor extends StatelessWidget {
+     required this.fronts,
+     required this.groups,
+     required this.onChanged,
++    this.badges = const {},
++    this.blockedGroups = const {},
+     this.tip,
+     this.warning,
+     this.landing = false,
+@@ -141,11 +163,13 @@ class _BindingEditor extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
++    final locale = Localizations.localeOf(context);
+     final front = landing ? binding.front : null;
+     final tip = this.tip;
+     final warning = this.warning;
+     final onPickFront = this.onPickFront;
+     final selected = _selected;
++    final underlayOnly = (defaults == null || !binding.all) && selected.isEmpty;
+     return Column(
+       crossAxisAlignment: CrossAxisAlignment.start,
+       children: [
+@@ -197,15 +221,23 @@ class _BindingEditor extends StatelessWidget {
+           spacing: 8,
+           runSpacing: 8,
+           children: [
++            _Pick(
++              label: underlayChipLabelOf(locale, selected: underlayOnly),
++              selected: underlayOnly,
++              onTap: () =>
++                  onChanged(binding.copyWith(all: false, groups: const [])),
++            ),
+             for (final name in groups)
+-              if (name != front)
++              if (name != front && !blockedGroups.contains(name))
+                 _Pick(
+                   label: name,
++                  badge: badges[name],
+                   selected: selected.contains(name),
+                   onTap: () => _toggleGroup(name),
+                 ),
+           ],
+         ),
++        if (underlayOnly) _buildTip(context, underlayChipTipOf(locale)),
+       ],
+     );
+   }
+@@ -214,8 +246,16 @@ class _BindingEditor extends StatelessWidget {
+ class EditNodeView extends ConsumerStatefulWidget with WallpaperProfilesTarget {
+   final ProxyNode? node;
+   final ValueNotifier<bool> ready;
+-
+-  const EditNodeView({super.key, this.node, required this.ready});
++  final bool? isStandardOverride;
++  final Future<List<ProxyNode>?> Function(BuildContext context)? onPickNewNodes;
++
++  const EditNodeView({
++    super.key,
++    this.node,
++    required this.ready,
++    this.isStandardOverride,
++    this.onPickNewNodes,
++  });
+ 
+   @override
+   ConsumerState<EditNodeView> createState() => EditNodeViewState();
+@@ -370,6 +410,26 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+     final profile = ref.read(currentProfileProvider);
+     final nodes = ref.read(nodesProvider);
+     final notifier = ref.read(nodesProvider.notifier);
++    final sanitizedBinding =
++        _binding != null &&
++            _role == NodeRole.landing &&
++            profile != null &&
++            !profile.isManaged
++        ? sanitizeLandingBinding(
++            _binding!,
++            frontBlockedGroupsOf(
++              front: _binding!.front,
++              groups: ref.read(groupsProvider),
++              libraryNodes: nodes,
++              currentNodeIds: {for (final item in _nodes) item.id},
++              currentNodeNames: {for (final item in _nodes) item.name},
++              profileId: profile.id,
++              managed: false,
++              scripted: _scripted,
++              isStandardOverride: widget.isStandardOverride,
++            ),
++          )
++        : _binding;
+     final added = <ProxyNode>[];
+     for (final node in _nodes) {
+       final saved = nodes.any((item) => item.id == node.id);
+@@ -379,7 +439,7 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+       );
+       final bindings = {...latest.bindings};
+       if (profile != null && !profile.isManaged && !_scripted) {
+-        if (_binding case final binding?) {
++        if (sanitizedBinding case final binding?) {
+           bindings[profile.id] = binding;
+         } else {
+           bindings.remove(profile.id);
+@@ -389,8 +449,10 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+         role: _role,
+         managedEnable: _managedEnable,
+         managed: _managed,
+-        scriptEnable: _scripted ? _binding != null : latest.scriptEnable,
+-        script: _scripted ? _binding ?? latest.script : latest.script,
++        scriptEnable: _scripted
++            ? sanitizedBinding != null
++            : latest.scriptEnable,
++        script: _scripted ? sanitizedBinding ?? latest.script : latest.script,
+         bindings: bindings,
+         autoConnect: _autoConnect,
+       );
+@@ -405,15 +467,20 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   }
+ 
+   Future<void> _handleAdd() async {
+-    final nodes = await showAddNodeSheet(context);
++    final picker = widget.onPickNewNodes ?? showAddNodeSheet;
++    final nodes = await picker(context);
+     if (nodes == null || nodes.isEmpty || !mounted) return;
++    final profile = ref.read(currentProfileProvider);
+     setState(() {
+       _nodes = nodes;
+       _tested = false;
+       _delay = null;
+       if (nodes.every((node) => node.isOverlay)) {
+         _role = NodeRole.regular;
+-        _managed = const NodeBinding(groups: [managedManualGroup]);
++        _managed = const NodeBinding(all: false, groups: []);
++        if (profile != null && !profile.isManaged) {
++          _binding ??= const NodeBinding();
++        }
+       }
+     });
+     unawaited(_loadManaged());
+@@ -473,21 +540,38 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   };
+ 
+   Future<void> _handlePickFront() async {
++    final profile = ref.read(currentProfileProvider);
++    final libraryNodes = ref.read(nodesProvider);
+     final front = await showFrontPicker(
+       selected: _binding?.front ?? '',
+       groups: ref.read(currentGroupsStateProvider).value,
+-      excluded: {for (final node in _nodes) node.name},
++      excluded: frontExcludedProxiesOf(
++        currentNodes: _nodes,
++        libraryNodes: libraryNodes,
++        profileId: profile?.id ?? '',
++        managed: profile?.isManaged ?? false,
++        scripted: _scripted,
++        isStandardOverride: widget.isStandardOverride,
++      ),
+     );
+     final binding = _binding;
+     if (front == null || binding == null || !mounted) return;
++    final blocked = frontBlockedGroupsOf(
++      front: front,
++      groups: ref.read(groupsProvider),
++      libraryNodes: libraryNodes,
++      currentNodeIds: {for (final node in _nodes) node.id},
++      currentNodeNames: {for (final node in _nodes) node.name},
++      profileId: profile?.id ?? '',
++      managed: profile?.isManaged ?? false,
++      scripted: _scripted,
++      isStandardOverride: widget.isStandardOverride,
++    );
+     setState(() {
+-      _binding = binding.copyWith(
+-        front: front,
+-        groups: [
+-          for (final item in binding.groups)
+-            if (item != front) item,
+-        ],
+-      );
++      _binding = sanitizeLandingBinding(binding.copyWith(front: front), {
++        front,
++        ...blocked,
++      });
+     });
+   }
+ 
+@@ -647,7 +731,29 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+             ),
+           ],
+           selected: _role,
+-          onSelected: (value) => setState(() => _role = value),
++          onSelected: (value) => setState(() {
++            _role = value;
++            final profile = ref.read(currentProfileProvider);
++            if (value == NodeRole.landing &&
++                _binding != null &&
++                profile != null &&
++                !profile.isManaged) {
++              _binding = sanitizeLandingBinding(
++                _binding!,
++                frontBlockedGroupsOf(
++                  front: _binding!.front,
++                  groups: ref.read(groupsProvider),
++                  libraryNodes: ref.read(nodesProvider),
++                  currentNodeIds: {for (final node in _nodes) node.id},
++                  currentNodeNames: {for (final node in _nodes) node.name},
++                  profileId: profile.id,
++                  managed: false,
++                  scripted: _scripted,
++                  isStandardOverride: widget.isStandardOverride,
++                ),
++              );
++            }
++          }),
+         ),
+         Padding(
+           padding: const EdgeInsets.fromLTRB(8, 10, 8, 0),
+@@ -710,6 +816,34 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+   List<Widget> _buildProfile(Profile profile, List<Group> groups) {
+     final binding = _binding;
+     final landing = _role == NodeRole.landing;
++    final injectable = [
++      for (final group in groups)
++        if (group.name != GroupName.GLOBAL.name) group,
++    ];
++    final libraryNodes = ref.watch(nodesProvider);
++    final localFronts = landing && binding != null
++        ? localFrontCandidatesOf(
++            currentNodes: _nodes,
++            libraryNodes: libraryNodes,
++            profileId: profile.id,
++            managed: false,
++            scripted: _scripted,
++            isStandardOverride: widget.isStandardOverride,
++          )
++        : const <String>[];
++    final blockedGroups = landing && binding != null
++        ? frontBlockedGroupsOf(
++            front: binding.front,
++            groups: injectable,
++            libraryNodes: libraryNodes,
++            currentNodeIds: {for (final node in _nodes) node.id},
++            currentNodeNames: {for (final node in _nodes) node.name},
++            profileId: profile.id,
++            managed: false,
++            scripted: _scripted,
++            isStandardOverride: widget.isStandardOverride,
++          )
++        : const <String>{};
+     return [
+       _buildSwitch(
+         title: appLocalizations.injectNode,
+@@ -724,27 +858,36 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+       if (binding != null) ...[
+         const SizedBox(height: 12),
+         _buildCard(
+-          groups.isEmpty
+-              ? Text(
+-                  appLocalizations.injectNodeEmpty,
+-                  style: context.textTheme.bodySmall?.copyWith(
+-                    color: context.colorScheme.onSurfaceVariant,
+-                  ),
+-                )
+-              : _BindingEditor(
+-                  binding: binding,
+-                  fronts: const [],
+-                  warning: _frontUdp
+-                      ? null
+-                      : appLocalizations.frontUdpUnsupported,
+-                  landing: landing,
+-                  groups: [
+-                    for (final group in groups)
+-                      if (group.name != GroupName.GLOBAL.name) group.name,
+-                  ],
+-                  onPickFront: _handlePickFront,
+-                  onChanged: (value) => setState(() => _binding = value),
+-                ),
++          _BindingEditor(
++            binding: binding,
++            fronts: localFronts,
++            warning: _frontUdp ? null : appLocalizations.frontUdpUnsupported,
++            landing: landing,
++            groups: [for (final group in injectable) group.name],
++            badges: unmanagedGroupBadgesOf(injectable),
++            blockedGroups: blockedGroups,
++            onPickFront: _handlePickFront,
++            onChanged: (value) => setState(() {
++              _binding = landing && value.front != binding.front
++                  ? sanitizeLandingBinding(
++                      value,
++                      frontBlockedGroupsOf(
++                        front: value.front,
++                        groups: injectable,
++                        libraryNodes: libraryNodes,
++                        currentNodeIds: {for (final node in _nodes) node.id},
++                        currentNodeNames: {
++                          for (final node in _nodes) node.name,
++                        },
++                        profileId: profile.id,
++                        managed: false,
++                        scripted: _scripted,
++                        isStandardOverride: widget.isStandardOverride,
++                      ),
++                    )
++                  : value;
++            }),
++          ),
+         ),
+       ],
+     ];
+diff --git a/lib/views/profiles/node_group_binding.dart b/lib/views/profiles/node_group_binding.dart
+new file mode 100644
+index 00000000..8378d746
+--- /dev/null
++++ b/lib/views/profiles/node_group_binding.dart
+@@ -0,0 +1,239 @@
++import 'dart:ui' show Locale;
++
++import 'package:bett_box/enum/enum.dart';
++import 'package:bett_box/models/models.dart';
++
++bool _isZhLocale(Locale locale) =>
++    locale.languageCode.toLowerCase().startsWith('zh');
++
++bool _isZhHantLocale(Locale locale) {
++  if (!_isZhLocale(locale)) return false;
++  if (locale.scriptCode?.toLowerCase() == 'hant') return true;
++  return switch (locale.countryCode?.toUpperCase()) {
++    'TC' || 'TW' || 'HK' || 'MO' => true,
++    _ => false,
++  };
++}
++
++String underlayChipLabelOf(Locale locale, {required bool selected}) {
++  final base = !_isZhLocale(locale)
++      ? 'Underlay / Front only'
++      : (_isZhHantLocale(locale) ? '僅入網 / 待用前置' : '仅入网 / 待用前置');
++  return selected ? '✓ $base' : base;
++}
++
++String underlayChipTipOf(Locale locale) {
++  if (!_isZhLocale(locale)) {
++    return 'Injected into core without joining exit groups — ready for mesh routing or as a front proxy';
++  }
++  return _isZhHantLocale(locale)
++      ? '不加入出口策略組，僅注入內核用於組網內網分流或作為其他節點的前置代理'
++      : '不加入出口策略组，仅注入内核用于组网内网分流或作为其他节点的前置代理';
++}
++
++String underlayNodeTagOf(Locale locale) {
++  if (!_isZhLocale(locale)) return 'Underlay';
++  return _isZhHantLocale(locale) ? '僅入網 / 前置' : '仅入网 / 前置';
++}
++
++bool isNodeActiveOnProfile(
++  ProxyNode node,
++  String profileId, {
++  required bool managed,
++  bool scripted = false,
++  bool? isStandardOverride,
++}) {
++  if (isStandardOverride == null) {
++    return node.activeOf(profileId, managed: managed, scripted: scripted);
++  }
++  return node.enable &&
++      (isStandardOverride || !node.isOverlay) &&
++      node.bindingOf(profileId, managed: managed, scripted: scripted) != null;
++}
++
++/// True when the node is injected without joining any exit group.
++bool isUnderlayOnlyBinding(NodeBinding? binding, {required bool managed}) =>
++    binding != null && !(managed && binding.all) && binding.groups.isEmpty;
++
++Map<String, String> unmanagedGroupBadgesOf(List<Group> groups) => {
++  for (final group in groups)
++    if (group.name != GroupName.GLOBAL.name && group.type != GroupType.Selector)
++      group.name: group.type.name,
++};
++
++Map<String, String> _activeNodeFronts({
++  required List<ProxyNode> libraryNodes,
++  required Set<String> currentNodeIds,
++  required String profileId,
++  required bool managed,
++  required bool scripted,
++  bool? isStandardOverride,
++}) {
++  final fronts = <String, String>{};
++  for (final item in libraryNodes) {
++    if (currentNodeIds.contains(item.id) ||
++        !item.isLanding ||
++        !isNodeActiveOnProfile(
++          item,
++          profileId,
++          managed: managed,
++          scripted: scripted,
++          isStandardOverride: isStandardOverride,
++        )) {
++      continue;
++    }
++    final front = item
++        .bindingOf(profileId, managed: managed, scripted: scripted)
++        ?.front;
++    if (front != null && front.isNotEmpty) {
++      fronts[item.name] = front;
++    }
++  }
++  return fronts;
++}
++
++Set<String> frontBlockedGroupsOf({
++  required String? front,
++  required List<Group> groups,
++  required List<ProxyNode> libraryNodes,
++  required Set<String> currentNodeIds,
++  required Set<String> currentNodeNames,
++  required String profileId,
++  required bool managed,
++  bool scripted = false,
++  bool? isStandardOverride,
++}) {
++  if (front == null || front.isEmpty) return const {};
++  final byName = {
++    for (final group in groups)
++      if (group.name != GroupName.GLOBAL.name) group.name: group,
++  };
++  final dialers = _activeNodeFronts(
++    libraryNodes: libraryNodes,
++    currentNodeIds: currentNodeIds,
++    profileId: profileId,
++    managed: managed,
++    scripted: scripted,
++    isStandardOverride: isStandardOverride,
++  );
++  final reached = <String>{};
++  final queue = <String>[];
++  void visit(String? name) {
++    if (name == null ||
++        name.isEmpty ||
++        currentNodeNames.contains(name) ||
++        !reached.add(name)) {
++      return;
++    }
++    queue.add(name);
++  }
++
++  visit(front);
++  for (var i = 0; i < queue.length; i++) {
++    final current = queue[i];
++    final group = byName[current];
++    if (group == null) {
++      visit(dialers[current]);
++      continue;
++    }
++    for (final member in group.all) {
++      visit(member.name);
++    }
++  }
++  return {
++    for (final name in reached)
++      if (byName.containsKey(name)) name,
++  };
++}
++
++Set<String> frontExcludedProxiesOf({
++  required List<ProxyNode> currentNodes,
++  required List<ProxyNode> libraryNodes,
++  required String profileId,
++  required bool managed,
++  bool scripted = false,
++  bool? isStandardOverride,
++}) {
++  final currentIds = {for (final node in currentNodes) node.id};
++  final excluded = {for (final node in currentNodes) node.name};
++  final dialers = _activeNodeFronts(
++    libraryNodes: libraryNodes,
++    currentNodeIds: currentIds,
++    profileId: profileId,
++    managed: managed,
++    scripted: scripted,
++    isStandardOverride: isStandardOverride,
++  );
++  var changed = true;
++  while (changed) {
++    changed = false;
++    for (final MapEntry(:key, :value) in dialers.entries) {
++      if (!excluded.contains(key) && excluded.contains(value)) {
++        excluded.add(key);
++        changed = true;
++      }
++    }
++  }
++  return excluded;
++}
++
++List<String> localFrontCandidatesOf({
++  required List<ProxyNode> currentNodes,
++  required List<ProxyNode> libraryNodes,
++  required String profileId,
++  required bool managed,
++  bool scripted = false,
++  bool? isStandardOverride,
++}) {
++  final excluded = frontExcludedProxiesOf(
++    currentNodes: currentNodes,
++    libraryNodes: libraryNodes,
++    profileId: profileId,
++    managed: managed,
++    scripted: scripted,
++    isStandardOverride: isStandardOverride,
++  );
++  final prioritized = <String>[];
++  final others = <String>[];
++  final seen = <String>{};
++  for (final item in libraryNodes) {
++    if (!isNodeActiveOnProfile(
++      item,
++      profileId,
++      managed: managed,
++      scripted: scripted,
++      isStandardOverride: isStandardOverride,
++    )) {
++      continue;
++    }
++    final name = item.name;
++    if (name.isEmpty || excluded.contains(name) || !seen.add(name)) {
++      continue;
++    }
++    final binding = item.bindingOf(
++      profileId,
++      managed: managed,
++      scripted: scripted,
++    );
++    if (item.isOverlay || isUnderlayOnlyBinding(binding, managed: managed)) {
++      prioritized.add(name);
++    } else {
++      others.add(name);
++    }
++  }
++  return [...prioritized, ...others];
++}
++
++NodeBinding sanitizeLandingBinding(
++  NodeBinding binding,
++  Set<String> blockedGroups,
++) {
++  if (blockedGroups.isEmpty) return binding;
++  final filtered = [
++    for (final item in binding.groups)
++      if (!blockedGroups.contains(item)) item,
++  ];
++  return filtered.length == binding.groups.length
++      ? binding
++      : binding.copyWith(groups: filtered);
++}
+diff --git a/lib/views/profiles/nodes.dart b/lib/views/profiles/nodes.dart
+index 41ee276f..bbd79013 100644
+--- a/lib/views/profiles/nodes.dart
++++ b/lib/views/profiles/nodes.dart
+@@ -16,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:material_ui/material_ui.dart';
+ 
+ import 'edit_node.dart';
++import 'node_group_binding.dart';
+ import 'node_reference_view.dart';
+ import 'node_templates_data.dart';
+ 
+@@ -506,6 +507,7 @@ class NodeItem extends ConsumerWidget {
+   final bool? selected;
+   final VoidCallback? onSelect;
+   final VoidCallback? onLongPress;
++  final bool? isStandardOverride;
+ 
+   const NodeItem({
+     super.key,
+@@ -513,6 +515,7 @@ class NodeItem extends ConsumerWidget {
+     this.selected,
+     this.onSelect,
+     this.onLongPress,
++    this.isStandardOverride,
+   });
+ 
+   @override
+@@ -524,14 +527,47 @@ class NodeItem extends ConsumerWidget {
+       ),
+     );
+     final scripted = !bundle && ref.watch(currentProfileScriptProvider) != null;
++    final currentProfileId = profileId ?? '';
++    final supported = isStandardOverride == null
++        ? node.isSupported
++        : (isStandardOverride! || !node.isOverlay);
+     final binding = node.bindingOf(
+-      profileId ?? '',
++      currentProfileId,
++      managed: managed,
++      scripted: scripted,
++    );
++    final active = isNodeActiveOnProfile(
++      node,
++      currentProfileId,
+       managed: managed,
+       scripted: scripted,
++      isStandardOverride: isStandardOverride,
+     );
+-    final front = node.isLanding ? binding?.front : null;
++    final underlayOnly =
++        active && isUnderlayOnlyBinding(binding, managed: managed);
++    final rawFront = node.isLanding ? binding?.front : null;
++    final front = rawFront != null && rawFront.isNotEmpty ? rawFront : null;
++    final hasActiveLocalFront =
++        front != null &&
++        ref.watch(
++          nodesProvider.select(
++            (nodes) => nodes.any(
++              (item) =>
++                  item.id != node.id &&
++                  item.name == front &&
++                  isNodeActiveOnProfile(
++                    item,
++                    currentProfileId,
++                    managed: managed,
++                    scripted: scripted,
++                    isStandardOverride: isStandardOverride,
++                  ),
++            ),
++          ),
++        );
+     final missing =
+         front != null &&
++        !hasActiveLocalFront &&
+         ref.watch(
+           groupsProvider.select(
+             (groups) =>
+@@ -548,7 +584,7 @@ class NodeItem extends ConsumerWidget {
+       color: scheme.onSurfaceVariant,
+     );
+     final detail = switch (front) {
+-      _ when !node.isSupported => appLocalizations.overlayUnsupported,
++      _ when !supported => appLocalizations.overlayUnsupported,
+       final front? when missing => appLocalizations.frontMissing(front),
+       final front? => '${appLocalizations.frontProxy}: $front',
+       _ => null,
+@@ -585,6 +621,15 @@ class NodeItem extends ConsumerWidget {
+                           tonal: true,
+                         ),
+                       ],
++                      if (underlayOnly) ...[
++                        const SizedBox(width: 8),
++                        _NodeTag(
++                          label: underlayNodeTagOf(
++                            Localizations.localeOf(context),
++                          ),
++                          tonal: true,
++                        ),
++                      ],
+                     ],
+                   ),
+                   const SizedBox(height: 8),
+@@ -598,7 +643,7 @@ class NodeItem extends ConsumerWidget {
+                             detail,
+                             maxLines: 1,
+                             overflow: TextOverflow.ellipsis,
+-                            style: missing || !node.isSupported
++                            style: missing || !supported
+                                 ? muted?.copyWith(color: scheme.error)
+                                 : muted,
+                           ),
+@@ -621,8 +666,8 @@ class NodeItem extends ConsumerWidget {
+               )
+             else
+               Switch(
+-                value: node.enable && node.isSupported,
+-                onChanged: node.isSupported
++                value: node.enable && supported,
++                onChanged: supported
+                     ? (value) {
+                         ref
+                             .read(nodesProvider.notifier)
+diff --git a/test/views/profiles/edit_node_groups_test.dart b/test/views/profiles/edit_node_groups_test.dart
+new file mode 100644
+index 00000000..125dd5e7
+--- /dev/null
++++ b/test/views/profiles/edit_node_groups_test.dart
+@@ -0,0 +1,702 @@
++import 'package:bett_box/common/common.dart';
++import 'package:bett_box/enum/enum.dart';
++import 'package:bett_box/l10n/l10n.dart';
++import 'package:bett_box/models/models.dart';
++import 'package:bett_box/providers/providers.dart';
++import 'package:bett_box/state.dart';
++import 'package:bett_box/views/profiles/edit_node.dart';
++import 'package:bett_box/views/profiles/node_group_binding.dart';
++import 'package:bett_box/views/profiles/nodes.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:material_ui/material_ui.dart';
++
++const _testDelegates = [
++  AppLocalizations.delegate,
++  ...GlobalMaterialLocalizations.delegates,
++];
++
++Group _group(String name, GroupType type, [List<String> members = const []]) =>
++    Group(
++      name: name,
++      type: type,
++      all: [for (final item in members) Proxy(name: item, type: 'Socks5')],
++    );
++
++void main() {
++  final sampleGroups = [
++    _group('GLOBAL', GroupType.Selector, ['手动选择', '自动测速', '故障转移', '负载均衡']),
++    _group('手动选择', GroupType.Selector, ['故障转移', 'sub1']),
++    _group('自动测速', GroupType.URLTest, ['sub1']),
++    _group('故障转移', GroupType.Fallback, ['自动测速', 'sub1']),
++    _group('负载均衡', GroupType.LoadBalance, ['sub1']),
++  ];
++
++  setUp(() async {
++    await AppLocalizations.load(const Locale('en'));
++    globalState.config = Config(themeProps: defaultThemeProps);
++    globalState.appState = AppState(
++      brightness: Brightness.light,
++      version: 0,
++      viewSize: const Size(800, 900),
++      requests: FixedList(maxLength),
++      logs: FixedList(maxLogLength),
++      traffics: FixedList(30),
++      totalTraffic: Traffic(),
++      systemUiOverlayStyle: const SystemUiOverlayStyle(),
++    );
++  });
++
++  Future<(GlobalKey<EditNodeViewState>, ProviderContainer)> pumpEditNode(
++    WidgetTester tester, {
++    required ProxyNode? node,
++    required ValueNotifier<bool> ready,
++    Locale locale = const Locale('en'),
++    bool? isStandardOverride,
++    Future<List<ProxyNode>?> Function(BuildContext context)? onPickNewNodes,
++  }) async {
++    await AppLocalizations.load(locale);
++    final editKey = GlobalKey<EditNodeViewState>();
++    late ProviderContainer container;
++    late BuildContext navContext;
++
++    await tester.pumpWidget(
++      ProviderScope(
++        child: MaterialApp(
++          locale: locale,
++          supportedLocales: AppLocalizations.delegate.supportedLocales,
++          localizationsDelegates: _testDelegates,
++          home: Builder(
++            builder: (context) {
++              container = ProviderScope.containerOf(context);
++              navContext = context;
++              return const Scaffold();
++            },
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++
++    Navigator.of(navContext).push(
++      MaterialPageRoute<void>(
++        builder: (_) => Scaffold(
++          body: EditNodeView(
++            key: editKey,
++            node: node,
++            ready: ready,
++            isStandardOverride: isStandardOverride,
++            onPickNewNodes: onPickNewNodes,
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    return (editKey, container);
++  }
++
++  group('node_group_binding helpers', () {
++    test(
++      'unmanagedGroupBadgesOf badges non-select groups and skips GLOBAL',
++      () {
++        expect(unmanagedGroupBadgesOf(sampleGroups), {
++          '自动测速': 'URLTest',
++          '故障转移': 'Fallback',
++          '负载均衡': 'LoadBalance',
++        });
++      },
++    );
++
++    test('underlay labels localize across Simplified Chinese, Traditional Chinese, and English', () {
++      const zhCN = Locale('zh', 'CN');
++      const zhTC = Locale('zh', 'TC');
++      const zhHant = Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant');
++      const en = Locale('en');
++
++      expect(underlayChipLabelOf(zhCN, selected: true), '✓ 仅入网 / 待用前置');
++      expect(underlayChipLabelOf(zhCN, selected: false), '仅入网 / 待用前置');
++      expect(underlayChipTipOf(zhCN), '不加入出口策略组，仅注入内核用于组网内网分流或作为其他节点的前置代理');
++      expect(underlayNodeTagOf(zhCN), '仅入网 / 前置');
++
++      expect(underlayChipLabelOf(zhTC, selected: true), '✓ 僅入網 / 待用前置');
++      expect(underlayChipLabelOf(zhHant, selected: false), '僅入網 / 待用前置');
++      expect(underlayChipTipOf(zhTC), '不加入出口策略組，僅注入內核用於組網內網分流或作為其他節點的前置代理');
++      expect(underlayNodeTagOf(zhTC), '僅入網 / 前置');
++
++      expect(
++        underlayChipLabelOf(en, selected: true),
++        '✓ Underlay / Front only',
++      );
++      expect(underlayChipLabelOf(en, selected: false), 'Underlay / Front only');
++      expect(underlayNodeTagOf(en), 'Underlay');
++    });
++
++    test(
++      'frontBlockedGroupsOf blocks direct and transitive front dependencies',
++      () {
++        final blocked = frontBlockedGroupsOf(
++          front: '手动选择',
++          groups: sampleGroups,
++          libraryNodes: const [],
++          currentNodeIds: const {'n1'},
++          currentNodeNames: const {'local-socks'},
++          profileId: 'p1',
++          managed: false,
++        );
++        expect(blocked, {'手动选择', '故障转移', '自动测速'});
++      },
++    );
++
++    test('frontBlockedGroupsOf traverses other active landing nodes and ignores self prior membership', () {
++      final groupsWithExistingSelf = [
++        _group('故障转移', GroupType.Fallback, ['local-socks', 'sub1']),
++        _group('其他组', GroupType.URLTest, ['sub1']),
++      ];
++      const otherLanding = ProxyNode(
++        id: 'n2',
++        proxy: {'name': 'relay-node', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {'p1': NodeBinding(front: '故障转移')},
++      );
++
++      expect(
++        frontBlockedGroupsOf(
++          front: 'relay-node',
++          groups: groupsWithExistingSelf,
++          libraryNodes: const [otherLanding],
++          currentNodeIds: const {'n1'},
++          currentNodeNames: const {'local-socks'},
++          profileId: 'p1',
++          managed: false,
++        ),
++        {'故障转移'},
++      );
++
++      const reverseLanding = ProxyNode(
++        id: 'n3',
++        proxy: {'name': 'downstream-node', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {'p1': NodeBinding(front: 'local-socks')},
++      );
++      const selfNode = ProxyNode(
++        id: 'n1',
++        proxy: {'name': 'local-socks', 'type': 'socks5'},
++      );
++      expect(
++        frontExcludedProxiesOf(
++          currentNodes: const [selfNode],
++          libraryNodes: const [selfNode, otherLanding, reverseLanding],
++          profileId: 'p1',
++          managed: false,
++        ),
++        {'local-socks', 'downstream-node'},
++      );
++    });
++
++    test('localFrontCandidatesOf prioritizes overlay and underlay nodes and enforces 3-hop cycle safety', () {
++      const groupedSocks = ProxyNode(
++        id: 'n-grouped',
++        proxy: {'name': 'GroupedSOCKS', 'type': 'socks5'},
++        role: NodeRole.regular,
++        bindings: {
++          'p1': NodeBinding(groups: ['手动选择']),
++        },
++      );
++      const underlaySocks = ProxyNode(
++        id: 'n-underlay',
++        proxy: {'name': 'UnderlaySOCKS', 'type': 'socks5'},
++        role: NodeRole.regular,
++        bindings: {'p1': NodeBinding()},
++      );
++      const easytierHop = ProxyNode(
++        id: 'n-et',
++        proxy: {'name': 'EasyTier', 'type': 'easytier'},
++        role: NodeRole.landing,
++        managed: NodeBinding(all: false, groups: []),
++        bindings: {
++          'p1': NodeBinding(front: 'Airport', groups: ['手动选择']),
++        },
++      );
++      const homeSocks = ProxyNode(
++        id: 'n-home',
++        proxy: {'name': 'HomeSOCKS5', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {
++          'p1': NodeBinding(front: 'EasyTier', groups: ['故障转移']),
++        },
++      );
++      const innerSocks = ProxyNode(
++        id: 'n-inner',
++        proxy: {'name': 'InnerSOCKS5', 'type': 'socks5'},
++        role: NodeRole.landing,
++        bindings: {
++          'p1': NodeBinding(front: 'HomeSOCKS5', groups: ['负载均衡']),
++        },
++      );
++      const disabledNode = ProxyNode(
++        id: 'n-off',
++        enable: false,
++        proxy: {'name': 'DisabledNode', 'type': 'socks5'},
++        bindings: {'p1': NodeBinding()},
++      );
++
++      final library = [
++        groupedSocks,
++        underlaySocks,
++        easytierHop,
++        homeSocks,
++        innerSocks,
++        disabledNode,
++      ];
++
++      // Valid 3-hop chain: Airport -> EasyTier -> HomeSOCKS5 -> InnerSOCKS5.
++      // Overlay & underlay-only nodes come first, followed by grouped active local nodes.
++      expect(
++        localFrontCandidatesOf(
++          currentNodes: const [innerSocks],
++          libraryNodes: library,
++          profileId: 'p1',
++          managed: false,
++          isStandardOverride: true,
++        ),
++        ['UnderlaySOCKS', 'EasyTier', 'GroupedSOCKS', 'HomeSOCKS5'],
++      );
++
++      // Editing EasyTier must exclude self, HomeSOCKS5 (2-hop cycle), and InnerSOCKS5 (3-hop cycle).
++      expect(
++        localFrontCandidatesOf(
++          currentNodes: const [easytierHop],
++          libraryNodes: library,
++          profileId: 'p1',
++          managed: false,
++          isStandardOverride: true,
++        ),
++        ['UnderlaySOCKS', 'GroupedSOCKS'],
++      );
++    });
++  });
++
++  group('EditNodeView & NodeItem underlay and front proxy UX', () {
++    testWidgets(
++      'shows Selector, URLTest, Fallback, LoadBalance with badges, mutual-exclusive underlay chip, and saves selection',
++      (tester) async {
++        final profile = Profile.normal(label: 'Unmanaged')
++            .copyWith(id: 'unmanaged-1', managed: false);
++        const initialNode = ProxyNode(
++          id: 'node-1',
++          proxy: {
++            'name': 'local-socks',
++            'type': 'socks5',
++            'server': '127.0.0.1',
++            'port': 1080,
++          },
++          role: NodeRole.regular,
++          managedEnable: false,
++        );
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [profile],
++          currentProfileId: profile.id,
++          nodes: const [initialNode],
++        );
++        globalState.appState = globalState.appState.copyWith(
++          groups: sampleGroups,
++        );
++
++        final ready = ValueNotifier<bool>(true);
++        addTearDown(ready.dispose);
++        final (editKey, container) = await pumpEditNode(
++          tester,
++          node: initialNode,
++          ready: ready,
++        );
++
++        await tester.tap(find.text(appLocalizations.injectNode));
++        await tester.pumpAndSettle();
++
++        // Defaults to active Underlay / Front only chip + tip.
++        expect(find.text('✓ Underlay / Front only'), findsOneWidget);
++        expect(
++          find.text(
++            'Injected into core without joining exit groups — ready for mesh routing or as a front proxy',
++          ),
++          findsOneWidget,
++        );
++        expect(find.text('GLOBAL'), findsNothing);
++        expect(find.text('手动选择'), findsOneWidget);
++        expect(find.text('自动测速'), findsOneWidget);
++        expect(find.text('故障转移'), findsOneWidget);
++        expect(find.text('负载均衡'), findsOneWidget);
++        expect(find.text('URLTest'), findsOneWidget);
++        expect(find.text('Fallback'), findsOneWidget);
++        expect(find.text('LoadBalance'), findsOneWidget);
++
++        // Selecting exit groups unselects Underlay / Front only and hides its tip.
++        await tester.tap(find.text('故障转移'));
++        await tester.pumpAndSettle();
++        await tester.tap(find.text('负载均衡'));
++        await tester.pumpAndSettle();
++        expect(find.text('✓ Underlay / Front only'), findsNothing);
++        expect(find.text('Underlay / Front only'), findsOneWidget);
++
++        // Tapping Underlay / Front only clears exit groups in 1 tap.
++        await tester.tap(find.text('Underlay / Front only'));
++        await tester.pumpAndSettle();
++        expect(find.text('✓ Underlay / Front only'), findsOneWidget);
++
++        // Re-select exit groups and verify save.
++        await tester.tap(find.text('故障转移'));
++        await tester.pumpAndSettle();
++        await tester.tap(find.text('负载均衡'));
++        await tester.pumpAndSettle();
++
++        editKey.currentState!.handleSave();
++        await tester.pumpAndSettle();
++
++        final saved = container.read(nodesProvider).single;
++        expect(saved.bindings['unmanaged-1']?.groups, ['故障转移', '负载均衡']);
++        await tester.pumpWidget(const SizedBox.shrink());
++      },
++    );
++
++    testWidgets(
++      'landing node hides and strips transitive front-proxy cycle groups',
++      (tester) async {
++        final profile = Profile.normal(label: 'Unmanaged')
++            .copyWith(id: 'unmanaged-1', managed: false);
++        const initialNode = ProxyNode(
++          id: 'node-1',
++          proxy: {
++            'name': 'local-socks',
++            'type': 'socks5',
++            'server': '127.0.0.1',
++            'port': 1080,
++          },
++          role: NodeRole.landing,
++          managedEnable: false,
++          bindings: {
++            'unmanaged-1': NodeBinding(front: '手动选择', groups: ['故障转移', '负载均衡']),
++          },
++        );
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [profile],
++          currentProfileId: profile.id,
++          nodes: const [initialNode],
++        );
++        globalState.appState = globalState.appState.copyWith(
++          groups: sampleGroups,
++        );
++
++        final ready = ValueNotifier<bool>(true);
++        addTearDown(ready.dispose);
++        final (editKey, container) = await pumpEditNode(
++          tester,
++          node: initialNode,
++          ready: ready,
++        );
++
++        // '手动选择' is shown once in Front Proxy, and blocked (along with '故障转移' and '自动测速') from Join Groups.
++        expect(find.text('手动选择'), findsOneWidget);
++        expect(find.text('故障转移'), findsNothing);
++        expect(find.text('自动测速'), findsNothing);
++        expect(find.text('负载均衡'), findsOneWidget);
++
++        editKey.currentState!.handleSave();
++        await tester.pumpAndSettle();
++
++        final saved = container.read(nodesProvider).single;
++        expect(saved.bindings['unmanaged-1']?.front, '手动选择');
++        expect(saved.bindings['unmanaged-1']?.groups, ['负载均衡']);
++        await tester.pumpWidget(const SizedBox.shrink());
++      },
++    );
++
++    testWidgets(
++      'adding new overlay node defaults to [ ✓ 仅入网 / 待用前置 ] even when injectable groups are empty',
++      (tester) async {
++        final profile = Profile.normal(label: 'Unmanaged')
++            .copyWith(id: 'unmanaged-1', managed: false);
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [profile],
++          currentProfileId: profile.id,
++        );
++        globalState.appState = globalState.appState.copyWith(groups: const []);
++
++        const draftedEasyTier = ProxyNode(
++          id: 'et-new',
++          proxy: {
++            'name': 'EasyTier',
++            'type': 'easytier',
++            'network-name': 'mesh-home',
++          },
++        );
++
++        final ready = ValueNotifier<bool>(false);
++        addTearDown(ready.dispose);
++        final (editKey, container) = await pumpEditNode(
++          tester,
++          node: null,
++          ready: ready,
++          locale: const Locale('zh', 'CN'),
++          isStandardOverride: true,
++          onPickNewNodes: (_) async => const [draftedEasyTier],
++        );
++
++        await tester.tap(find.text(appLocalizations.addNode));
++        await tester.pumpAndSettle();
++
++        expect(ready.value, isTrue);
++        expect(find.text(appLocalizations.injectNodeEmpty), findsNothing);
++        expect(find.text('✓ 仅入网 / 待用前置'), findsOneWidget);
++        expect(find.text('不加入出口策略组，仅注入内核用于组网内网分流或作为其他节点的前置代理'), findsOneWidget);
++
++        editKey.currentState!.handleSave();
++        await tester.pumpAndSettle();
++
++        final saved = container.read(nodesProvider).single;
++        expect(saved.role, NodeRole.regular);
++        expect(saved.managed, const NodeBinding(all: false, groups: []));
++        expect(saved.bindings['unmanaged-1'], const NodeBinding());
++        await tester.pumpWidget(const SizedBox.shrink());
++        await tester.pump(const Duration(seconds: 6));
++      },
++    );
++
++    testWidgets(
++      '1-tap selects ungrouped EasyTier as Front proxy of SOCKS5 in an unmanaged profile',
++      (tester) async {
++        tester.view.physicalSize = const Size(800, 1400);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        final unmanagedProfile = Profile.normal(label: 'Unmanaged')
++            .copyWith(id: 'unmanaged-1', managed: false);
++        const easytierNode = ProxyNode(
++          id: 'et-1',
++          proxy: {
++            'name': 'EasyTier',
++            'type': 'easytier',
++            'network-name': 'mesh-home',
++          },
++          role: NodeRole.regular,
++          managedEnable: true,
++          managed: NodeBinding(all: false, groups: []),
++          bindings: {'unmanaged-1': NodeBinding(groups: [])},
++        );
++        const socksNode = ProxyNode(
++          id: 'socks-1',
++          proxy: {
++            'name': 'HomeSOCKS5',
++            'type': 'socks5',
++            'server': '10.144.144.2',
++            'port': 1080,
++          },
++          role: NodeRole.landing,
++          managedEnable: true,
++        );
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [unmanagedProfile],
++          currentProfileId: unmanagedProfile.id,
++          nodes: const [easytierNode, socksNode],
++        );
++        // EasyTier is intentionally absent from sampleGroups (ungrouped underlay mode).
++        globalState.appState = globalState.appState.copyWith(
++          groups: sampleGroups,
++        );
++
++        final ready = ValueNotifier<bool>(true);
++        addTearDown(ready.dispose);
++        final (editKey, container) = await pumpEditNode(
++          tester,
++          node: socksNode,
++          ready: ready,
++          locale: const Locale('zh', 'CN'),
++          isStandardOverride: true,
++        );
++
++        await tester.tap(find.text(appLocalizations.injectNode));
++        await tester.pumpAndSettle();
++
++        // EasyTier is pinned up front as a 1-tap Front proxy chip!
++        expect(find.text('EasyTier'), findsOneWidget);
++        await tester.tap(find.text('EasyTier'));
++        await tester.pumpAndSettle();
++
++        await tester.tap(find.text('手动选择'));
++        await tester.pumpAndSettle();
++
++        editKey.currentState!.handleSave();
++        await tester.pumpAndSettle();
++
++        final savedSocks = container
++            .read(nodesProvider)
++            .firstWhere((item) => item.id == 'socks-1');
++        expect(savedSocks.bindings['unmanaged-1']?.front, 'EasyTier');
++        expect(savedSocks.bindings['unmanaged-1']?.groups, ['手动选择']);
++        await tester.pumpWidget(const SizedBox.shrink());
++      },
++    );
++
++    testWidgets(
++      'scripted profile reads and writes the sanitized global script binding',
++      (tester) async {
++        final profile = Profile.normal(label: 'Scripted')
++            .copyWith(id: 'scripted-1', managed: false, scriptId: 'script-1');
++        const initialNode = ProxyNode(
++          id: 'node-1',
++          proxy: {
++            'name': 'local-socks',
++            'type': 'socks5',
++            'server': '127.0.0.1',
++            'port': 1080,
++          },
++          role: NodeRole.landing,
++          managedEnable: false,
++          script: NodeBinding(front: '手动选择', groups: ['故障转移', '负载均衡']),
++        );
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [profile],
++          currentProfileId: profile.id,
++          scriptProps: const ScriptProps(
++            scripts: [Script(id: 'script-1', label: 'Script')],
++          ),
++          nodes: const [initialNode],
++        );
++        globalState.appState = globalState.appState.copyWith(
++          groups: sampleGroups,
++        );
++
++        final ready = ValueNotifier<bool>(true);
++        addTearDown(ready.dispose);
++        final (editKey, container) = await pumpEditNode(
++          tester,
++          node: initialNode,
++          ready: ready,
++        );
++
++        expect(
++          find.text(appLocalizations.injectNodeGlobalDesc),
++          findsOneWidget,
++        );
++        expect(find.text('故障转移'), findsNothing);
++        expect(find.text('负载均衡'), findsOneWidget);
++
++        editKey.currentState!.handleSave();
++        await tester.pumpAndSettle();
++
++        final saved = container.read(nodesProvider).single;
++        expect(saved.bindings, isEmpty);
++        expect(saved.scriptEnable, isTrue);
++        expect(saved.script.front, '手动选择');
++        expect(saved.script.groups, ['负载均衡']);
++        await tester.pumpWidget(const SizedBox.shrink());
++      },
++    );
++
++    testWidgets(
++      'NodeItem renders [仅入网 / 前置] tag and suppresses false frontMissing while local front is active',
++      (tester) async {
++        const locale = Locale('zh', 'CN');
++        await AppLocalizations.load(locale);
++        final profile = Profile.normal(label: 'Unmanaged')
++            .copyWith(id: 'unmanaged-1', managed: false);
++        const easytierNode = ProxyNode(
++          id: 'et-1',
++          proxy: {
++            'name': 'EasyTier',
++            'type': 'easytier',
++            'network-name': 'mesh-home',
++          },
++          role: NodeRole.regular,
++          bindings: {'unmanaged-1': NodeBinding(groups: [])},
++        );
++        const socksNode = ProxyNode(
++          id: 'socks-1',
++          proxy: {
++            'name': 'HomeSOCKS5',
++            'type': 'socks5',
++            'server': '10.144.144.2',
++            'port': 1080,
++          },
++          role: NodeRole.landing,
++          bindings: {
++            'unmanaged-1': NodeBinding(front: 'EasyTier', groups: ['手动选择']),
++          },
++        );
++        globalState.config = Config(
++          themeProps: defaultThemeProps,
++          profiles: [profile],
++          currentProfileId: profile.id,
++          nodes: const [easytierNode, socksNode],
++        );
++        globalState.appState = globalState.appState.copyWith(
++          groups: sampleGroups,
++        );
++
++        late ProviderContainer container;
++        await tester.pumpWidget(
++          ProviderScope(
++            child: MaterialApp(
++              locale: locale,
++              supportedLocales: AppLocalizations.delegate.supportedLocales,
++              localizationsDelegates: _testDelegates,
++              home: Builder(
++                builder: (context) {
++                  container = ProviderScope.containerOf(context);
++                  return Consumer(
++                    builder: (_, ref, _) {
++                      final nodes = ref.watch(nodesProvider);
++                      return Scaffold(
++                        body: ListView(
++                          children: [
++                            for (final item in nodes)
++                              NodeItem(
++                                key: ValueKey(item.id),
++                                node: item,
++                                isStandardOverride: true,
++                              ),
++                          ],
++                        ),
++                      );
++                    },
++                  );
++                },
++              ),
++            ),
++          ),
++        );
++        await tester.pumpAndSettle();
++
++        // EasyTier shows [仅入网 / 前置], and HomeSOCKS5 shows [落地节点] + 前置代理: EasyTier without false missing warning.
++        expect(find.text('仅入网 / 前置'), findsOneWidget);
++        expect(find.text(appLocalizations.landingNode), findsOneWidget);
++        expect(
++          find.text('${appLocalizations.frontProxy}: EasyTier'),
++          findsOneWidget,
++        );
++        expect(
++          find.text(appLocalizations.frontMissing('EasyTier')),
++          findsNothing,
++        );
++
++        // Disabling EasyTier hides its active underlay tag and marks HomeSOCKS5's front proxy missing.
++        container
++            .read(nodesProvider.notifier)
++            .setNode(easytierNode.copyWith(enable: false));
++        await tester.pumpAndSettle();
++
++        expect(find.text('仅入网 / 前置'), findsNothing);
++        expect(
++          find.text(appLocalizations.frontMissing('EasyTier')),
++          findsOneWidget,
++        );
++        await tester.pumpWidget(const SizedBox.shrink());
++      },
++    );
++  });
++}
+-- 
+2.47.0.windows.2
+

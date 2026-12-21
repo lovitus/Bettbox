@@ -1,8 +1,8 @@
-From f4367efa2cf7fd70970f9c042495e6ff36bac43f Mon Sep 17 00:00:00 2001
+From cf976e883d697c08a7aef4a8be2b1bdc46927838 Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 14:50:00 +0800
-Subject: [PATCH 4/5] feat(easytier): wait for route readiness and surface
- connect status
+Subject: [PATCH] feat(easytier): wait for route readiness and surface connect
+ status
 
 Wait for OSPF peer route and DHCP IPv4 readiness on cold DialContext, ListenPacketContext, and overlayActivate calls, and keep overlayStatus in starting state with throttled connect_error diagnostics until peers and IPv4 are ready.
 ---
@@ -13,7 +13,7 @@ Wait for OSPF peer route and DHCP IPv4 readiness on cold DialContext, ListenPack
  create mode 100644 core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
 
 diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
-index 76d0933..cf4f3d6 100644
+index 76d0933f..cf4f3d6e 100644
 --- a/core/Clash.Meta/adapter/outbound/easytier.go
 +++ b/core/Clash.Meta/adapter/outbound/easytier.go
 @@ -4,14 +4,17 @@ package outbound
@@ -416,7 +416,7 @@ index 76d0933..cf4f3d6 100644
  	e.mu.Lock()
 diff --git a/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
 new file mode 100644
-index 0000000..44f73ac
+index 00000000..44f73acd
 --- /dev/null
 +++ b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
 @@ -0,0 +1,133 @@
@@ -554,7 +554,7 @@ index 0000000..44f73ac
 +	}
 +}
 diff --git a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
-index 9f35fd5..00ebda6 100644
+index 9f35fd56..00ebda66 100644
 --- a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
 +++ b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
 @@ -46,7 +46,15 @@ func (e *EasyTier) overlayActivate(ctx context.Context) error {

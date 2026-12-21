@@ -39,7 +39,8 @@ jobs:
 
   build:
     needs: discover
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.tags != '[]' && needs.discover.outputs.tags != ''
+    # Discovery returns at most the newest unmirrored stable release (no back-fill).
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.tags != '[]' && needs.discover.outputs.tags != ''
     strategy:
       fail-fast: false
       max-parallel: 1

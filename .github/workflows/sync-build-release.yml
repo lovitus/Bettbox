@@ -101,18 +101,20 @@ jobs:
           git config user.name 'bettbox-builder'
           git config user.email 'actions@users.noreply.github.com'
 
-          # Keep the reviewed v1.20.3 ancestor blobs available for git am --3way on shallow clones.
+          # Keep the reviewed base blobs available for git am --3way on shallow clones:
+          # v1.20.3 for 0001 (kept byte-identical) and v1.20.5 for the rebased 0002-0006.
           git fetch --no-tags --depth=1 origin a8c275d9f02244dba7d959c759a7333030e857fa
+          git fetch --no-tags --depth=1 origin 1424c8088f5a5ab8b460439f0d6421bc9a263ca1
 
           shopt -s nullglob
           patches=(../patches/*.patch)
-          [[ "${#patches[@]}" -eq 5 ]] || { echo "Expected 5 patch files, found ${#patches[@]}" >&2; exit 1; }
-          for patch_file in "${patches[@]}"; do
-            git am --3way "$patch_file"
-          done
+          [[ "${#patches[@]}" -eq 6 ]] || { echo "Expected 6 patch files, found ${#patches[@]}" >&2; exit 1; }
+          # Adapts only reviewed upstream routing changes around 0001, then git am --3way the rest.
+          python3 ../scripts/apply-upstream-patches.py
 
           ../scripts/patch-app-links.sh .
-          git add lib/common/constant.dart lib/views/about.dart
+          git add lib/common/constant.dart lib/views/about.dart lib/common/system.dart \
+            linux/packaging/{deb,rpm}/make_config.yaml
           git commit -m 'chore(builder): point updates and releases to lovitus/Bettbox'
 
           echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
@@ -195,7 +197,8 @@ jobs:
           )
           (
             cd source/core/Clash.Meta
-            go test -race -count=1 ./component/easytier/... ./adapter/outboundgroup ./hub/route
+            go test -race -count=1 ./adapter/outboundgroup ./hub/route
+            go test -race -count=1 -run 'ConnectError|WaitRouteReady' ./adapter/outbound
             go test -count=1 ./common/convert/... ./adapter/...
             go test -tags no_easytier -count=1 ./adapter/outbound -run '^$'
             go test -tags with_gvisor ./...
@@ -476,10 +479,12 @@ jobs:
           done
           sudo apt-get install -y -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true --fix-missing libcurl4-openssl-dev ninja-build libgtk-3-dev rpm
 
+      # Compatible targets keep GOAMD64=v1; upstream setup.dart now sets GOEXPERIMENT=nogreenteagc,
+      # which Go 1.24 rejects, so every target uses Go 1.25.
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: ${{ matrix.compatible == true && '1.24.x' || '1.25.x' }}
+          go-version: '1.25.x'
           cache-dependency-path: source/core/go.sum
 
       - name: Select Xcode (macOS)
@@ -491,6 +496,11 @@ jobs:
           [[ -n "$xcode" ]] || { echo 'Xcode 16+ was not found on runner' >&2; exit 1; }
           sudo xcode-select -s "$xcode"
           xcodebuild -version
+
+      - name: Install unzip (Windows)
+        if: ${{ matrix.platform == 'windows' && !contains(matrix.os, 'arm') }}
+        shell: bash
+        run: command -v unzip || choco install unzip -y --no-progress
 
       - name: Set up Flutter
         if: ${{ !contains(matrix.os, 'arm') }}
@@ -546,10 +556,11 @@ jobs:
         working-directory: source/core
         run: |
           set -euo pipefail
-          sing_tun_version="$(grep -E 'github\.com/metacubex/sing-tun[[:space:]]+v[^[:space:]]+' go.mod | awk '{print $2}')"
-          go mod download "github.com/metacubex/sing-tun@${sing_tun_version}"
-          mod_cache="$(cygpath -u "$(go env GOMODCACHE)")"
-          tun_file="${mod_cache}/github.com/metacubex/sing-tun@${sing_tun_version}/tun_windows.go"
+          # v1.20.5+ replaces sing-tun with appshubcc/sing-tun; patch the module the build resolves.
+          go mod download github.com/metacubex/sing-tun
+          tun_dir="$(go list -m -f '{{.Dir}}' github.com/metacubex/sing-tun)"
+          test -n "$tun_dir"
+          tun_file="$(cygpath -u "$tun_dir")/tun_windows.go"
           chmod +w "$tun_file"
           perl -pi -e 's/inetIf\.ForwardingEnabled = true/inetIf.ForwardingEnabled = false/g' "$tun_file"
           grep -Fq 'inetIf.ForwardingEnabled = false' "$tun_file"
@@ -565,7 +576,20 @@ jobs:
           set -euo pipefail
           flutter pub get
           dart run build_runner build
-          dart setup.dart "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --env ${{ needs.prepare.outputs.prerelease == 'true' && 'pre' || 'stable' }} ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }}
+          build() {
+            dart setup.dart "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --env ${{ needs.prepare.outputs.prerelease == 'true' && 'pre' || 'stable' }} ${{ matrix.compatible == true && '--compatible' || '' }} ${{ matrix.standard == true && '--standard' || '' }}
+          }
+          if [[ "${{ matrix.platform }}" != android ]]; then
+            build
+          else
+            # Retry only Maven/Gradle rate limiting (HTTP 429) with linear backoff.
+            log="$RUNNER_TEMP/android-build.log"
+            for attempt in 1 2 3; do
+              if build 2>&1 | tee "$log"; then break; fi
+              if [[ $attempt == 3 ]] || ! grep -Fq 'Received status code 429' "$log"; then exit 1; fi
+              sleep $((attempt * 60))
+            done
+          fi
 
       - name: Build Windows core
         if: matrix.platform == 'windows'
@@ -870,11 +894,12 @@ jobs:
               features: {
                 patches: $patches,
                 series: [
-                  "mihomo PR #2627 persistent-pin + timeout-node selection guard",
-                  "EasyTier / ZeroTier / Tailscale / SOCKS first-class node templates, reference guide, and validation",
-                  "Unmanaged profile node injection into url-test, fallback, and load-balance groups (Issue #690)",
-                  "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting",
-                  "lovitus/easytier Stealth v1 outer tunnel obfuscation compatibility"
+                  "mihomo PR #2627 persistent-pin + timeout-node selection guard (adapted to upstream SmartPick and keep-fixed)",
+                  "SOCKS5 / socks5+tls / Telegram share links, commented import lines, and SOCKS node validation",
+                  "EasyTier / ZeroTier / Tailscale / SOCKS protocol templates and configuration reference",
+                  "Node injection guards for provider dialer cycles, filtered groups, and provider name collisions",
+                  "Underlay-only node mode, group type badges, and local front proxy chips with cycle prevention",
+                  "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting"
                 ]
               },
               signing: {
@@ -913,13 +938,14 @@ jobs:
               )
 
           notes = textwrap.dedent(f"""\
-          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies five reviewed feature patches:
+          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies six reviewed feature patches:
 
-          1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups.
-          2. **Mesh & SOCKS Node Templates**: First-class EasyTier, ZeroTier, Tailscale, and SOCKS node creation UI, editable localized templates, configuration reference guide, and validation.
-          3. **Auto-Group Node Injection (Issue #690)**: Bind unmanaged profile nodes directly or as landing nodes into `url-test`, `fallback`, and `load-balance` groups with cycle prevention.
-          4. **EasyTier Readiness & Status**: Wait for OSPF peer routes and DHCP IPv4 on cold dials/activations and surface `connect_error` diagnostics while starting.
-          5. **EasyTier Stealth Obfuscation**: Optional `stealth-mode` / `stealth-window-secs` compatibility with `lovitus/easytier` Stealth v1 over TCP and UDP with legacy fallback.
+          1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups, keeping upstream SmartPick and `keep-fixed` behaviour.
+          2. **SOCKS Share Links**: Import `socks5://`, `socks5s://` / `socks5+tls://`, and Telegram SOCKS links, export SOCKS5 links with TLS options, ignore commented lines, and validate SOCKS nodes.
+          3. **Protocol Templates**: EasyTier, ZeroTier, Tailscale, and SOCKS node creation next to WARP, with editable localized templates and a configuration reference in the node editor.
+          4. **Injection Guards**: Core-side protection against front-proxy cycles through proxy providers, exact-name binding into filtered or include-all groups, and provider name collisions.
+          5. **Underlay Mode & Local Fronts**: "Underlay / Front only" binding, group type badges, and one-tap local front proxy chips for unmanaged and scripted profiles, with cycle prevention.
+          6. **EasyTier Readiness & Status**: Wait for OSPF peer routes and DHCP IPv4 on cold dials/activations and surface `connect_error` diagnostics while starting.
 
           The application's GitHub link, update check, and automatic asset download all point to `lovitus/Bettbox`.
 
@@ -930,7 +956,7 @@ jobs:
           - **Android**: eight APKs covering `arm64-v8a`, `x86_64`, `armeabi-v7a` and `universal` for both editions, signed with this repository's persistent keystore (certificate SHA-256: `{android_sha}`).
           - **Windows**: six **unsigned** installers (`amd64`, `arm64` and `amd64-compatible` in each edition) and two **unsigned** slim portable ZIPs (`amd64` and `amd64-compatible`).
           {macos_line}
-          - **Linux**: fourteen packages across both editions (AppImage, DEB and RPM for `amd64` and `amd64-compatible`, plus DEB for `arm64`).
+          - **Linux**: fourteen packages across both editions (AppImage, DEB and RPM for `amd64` and `amd64-compatible`, plus DEB for `arm64`). Linux file capabilities stay restricted to network administration, raw sockets and binding privileged ports; process identification that needs `CAP_SYS_PTRACE` may be unavailable.
 
           All 24 upstream matrix entries, Go/Flutter verification suites, Linux package capability checks, and signing jobs must succeed before publication. The in-app updater uses `sha256sums.txt` (34 binaries) to verify downloads; `SHA256SUMS` (37 files) additionally covers `sha256sums.txt`, the patched source archive, and `SOURCE_PROVENANCE.json`.
 

@@ -39,18 +39,24 @@ def mirrored(release, downstream):
                and other["prerelease"] == release["prerelease"] for other in downstream)
 
 
+def version(name):
+    # The app uses vX.Y.Z both for comparing stable versions and naming downloads.
+    match = re.fullmatch(r"v([0-9]+)[.]([0-9]+)[.]([0-9]+)", name)
+    return tuple(map(int, match.groups())) if match else ()
+
+
 def pending_tags(upstream, downstream):
-    pending = [r for r in upstream if not r["draft"] and (r.get("published_at") or "") >= TRACK_FROM
-               and not mirrored(r, downstream)]
-    return [r["tag_name"] for r in sorted(pending, key=lambda r: (r["published_at"], r["tag_name"]))]
+    # Build only the newest published stable release. Older releases and previews are not
+    # back-filled one by one; a manual dispatch can still rebuild any published tag.
+    stable = [r for r in upstream if not r["draft"] and not r["prerelease"] and version(r["tag_name"])
+              and (r.get("published_at") or "") >= TRACK_FROM]
+    if not stable:
+        return []
+    latest = max(stable, key=lambda r: (version(r["tag_name"]), r["published_at"]))
+    return [] if mirrored(latest, downstream) else [latest["tag_name"]]
 
 
 def latest_stable(tag, downstream):
-    # The app uses vX.Y.Z both for comparing stable versions and naming downloads.
-    def version(name):
-        match = re.fullmatch(r"v([0-9]+)[.]([0-9]+)[.]([0-9]+)", name)
-        return tuple(map(int, match.groups())) if match else ()
-
     current = [version(r["tag_name"]) for r in downstream if not r["draft"] and not r["prerelease"]]
     return bool(version(tag)) and version(tag) >= max(current, default=())
 

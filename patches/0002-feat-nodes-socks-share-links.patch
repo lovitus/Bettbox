@@ -1,0 +1,912 @@
+From 20f800167bb36c6f9e4060a6399262ad36f62b40 Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 15:54:24 +0800
+Subject: [PATCH] feat(nodes): add socks5 share links, import comments, and
+ validation
+
+Parse socks5s / socks5+tls / tg:// and t.me SOCKS share links (TLS, insecure, sni, fingerprint), export socks5 share links with URL-safe credentials and TLS options, strip commented lines before share-link conversion, normalize socks/socks5h node types and bracketed servers, and reject SOCKS nodes without a valid server or port.
+---
+ core/Clash.Meta/common/convert/converter.go  |  59 +++--
+ core/Clash.Meta/common/convert/socks.go      | 220 +++++++++++++++++
+ core/Clash.Meta/common/convert/socks_test.go | 160 +++++++++++++
+ core/nodes.go                                |  11 +-
+ core/proxy_share.go                          |  22 +-
+ core/socks_nodes.go                          |  89 +++++++
+ core/socks_nodes_test.go                     | 235 +++++++++++++++++++
+ 7 files changed, 760 insertions(+), 36 deletions(-)
+ create mode 100644 core/Clash.Meta/common/convert/socks.go
+ create mode 100644 core/Clash.Meta/common/convert/socks_test.go
+ create mode 100644 core/socks_nodes.go
+ create mode 100644 core/socks_nodes_test.go
+
+diff --git a/core/Clash.Meta/common/convert/converter.go b/core/Clash.Meta/common/convert/converter.go
+index 2ae31320..1fca695f 100644
+--- a/core/Clash.Meta/common/convert/converter.go
++++ b/core/Clash.Meta/common/convert/converter.go
+@@ -556,7 +556,23 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 
+ 			proxies = append(proxies, ssr)
+ 
+-		case "socks", "socks5", "socks5h", "http", "https":
++		case "tg":
++			if socks, ok := parseTelegramSocksLink(line, names); ok && socks != nil {
++				proxies = append(proxies, socks)
++			}
++
++		case "socks", "socks5", "socks5h", "socks5s", "socks5+tls":
++			if socks, ok := parseSocksShareLink(scheme, body, line, names); ok {
++				proxies = append(proxies, socks)
++			}
++
++		case "http", "https":
++			if socks, isTG := parseTelegramSocksLink(line, names); isTG {
++				if socks != nil {
++					proxies = append(proxies, socks)
++				}
++				continue
++			}
+ 			link, err := url.Parse(line)
+ 			if err != nil {
+ 				continue
+@@ -574,39 +590,20 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 				remarks = fmt.Sprintf("%s:%s", server, portStr)
+ 			}
+ 			name := uniqueName(names, remarks)
+-			encodeStr := link.User.String()
+-			var username, password string
+-			if encodeStr != "" {
+-				decodeStr := string(DecodeBase64([]byte(encodeStr)))
+-				splitStr := strings.Split(decodeStr, ":")
+-
+-				// todo: should use url.QueryUnescape ?
+-				username = splitStr[0]
+-				if len(splitStr) == 2 {
+-					password = splitStr[1]
+-				}
+-			}
+-			socks := make(map[string]any, 10)
+-			socks["name"] = name
+-			socks["type"] = func() string {
+-				switch scheme {
+-				case "socks", "socks5", "socks5h":
+-					return "socks5"
+-				case "http", "https":
+-					return "http"
+-				}
+-				return scheme
+-			}()
+-			socks["server"] = server
+-			socks["port"] = portStr
+-			socks["username"] = username
+-			socks["password"] = password
+-			socks["skip-cert-verify"] = true
++			username, password := decodeShareUserInfo(link.User)
++			httpProxy := make(map[string]any, 10)
++			httpProxy["name"] = name
++			httpProxy["type"] = "http"
++			httpProxy["server"] = server
++			httpProxy["port"] = portStr
++			httpProxy["username"] = username
++			httpProxy["password"] = password
++			httpProxy["skip-cert-verify"] = true
+ 			if scheme == "https" {
+-				socks["tls"] = true
++				httpProxy["tls"] = true
+ 			}
+ 
+-			proxies = append(proxies, socks)
++			proxies = append(proxies, httpProxy)
+ 
+ 		case "anytls":
+ 			// https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
+diff --git a/core/Clash.Meta/common/convert/socks.go b/core/Clash.Meta/common/convert/socks.go
+new file mode 100644
+index 00000000..a3e62fff
+--- /dev/null
++++ b/core/Clash.Meta/common/convert/socks.go
+@@ -0,0 +1,220 @@
++package convert
++
++import (
++	"fmt"
++	"net/url"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++)
++
++func isTelegramHost(host string) bool {
++	switch strings.ToLower(host) {
++	case "t.me", "telegram.me", "telegram.dog":
++		return true
++	default:
++		return false
++	}
++}
++
++func validPortString(portStr string) bool {
++	port, err := strconv.Atoi(portStr)
++	return err == nil && port >= 1 && port <= 65535
++}
++
++func decodeShareUserInfo(user *url.Userinfo) (username, password string) {
++	if user == nil {
++		return "", ""
++	}
++	if pass, hasPass := user.Password(); hasPass {
++		return user.Username(), pass
++	}
++	rawUser := user.String()
++	if rawUser == "" {
++		return "", ""
++	}
++	if decoded, err := TryDecodeBase64(rawUser); err == nil && utf8.Valid(decoded) {
++		if u, p, hasColon := strings.Cut(string(decoded), ":"); hasColon {
++			return u, p
++		}
++	}
++	return user.Username(), ""
++}
++
++func parseTelegramSocksLink(line string, names map[string]int) (map[string]any, bool) {
++	link, err := url.Parse(line)
++	if err != nil {
++		return nil, false
++	}
++	switch strings.ToLower(link.Scheme) {
++	case "tg":
++		if !strings.EqualFold(link.Host, "socks") && !strings.EqualFold(strings.Trim(link.Path, "/"), "socks") {
++			return nil, false
++		}
++	case "http", "https":
++		if !isTelegramHost(link.Hostname()) || !strings.EqualFold(strings.Trim(link.Path, "/"), "socks") {
++			return nil, false
++		}
++	default:
++		return nil, false
++	}
++
++	query := link.Query()
++	server := strings.TrimSpace(query.Get("server"))
++	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
++		server = server[1 : len(server)-1]
++	}
++	portStr := strings.TrimSpace(query.Get("port"))
++	if server == "" || !validPortString(portStr) {
++		return nil, true
++	}
++
++	remarks := link.Fragment
++	if remarks == "" {
++		remarks = query.Get("remarks")
++	}
++	if remarks == "" {
++		remarks = fmt.Sprintf("%s:%s", server, portStr)
++	}
++
++	udp := true
++	if rawUDP := query.Get("udp"); rawUDP != "" {
++		if parsed, err := strconv.ParseBool(rawUDP); err == nil {
++			udp = parsed
++		}
++	}
++
++	socks := map[string]any{
++		"name":   uniqueName(names, remarks),
++		"type":   "socks5",
++		"server": server,
++		"port":   portStr,
++		"udp":    udp,
++	}
++	if user := query.Get("user"); user != "" {
++		socks["username"] = user
++	}
++	if pass := query.Get("pass"); pass != "" {
++		socks["password"] = pass
++	}
++	return socks, true
++}
++
++func parseSocksShareURI(scheme, body, line string) (*url.URL, error) {
++	link, err := url.Parse(line)
++	if err == nil && link.Hostname() != "" && link.Port() != "" {
++		return link, nil
++	}
++	beforeFrag, frag, hasFrag := strings.Cut(body, "#")
++	authorityCandidate, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
++	authorityCandidate = strings.Trim(authorityCandidate, "/")
++	if authorityCandidate == "" || strings.Contains(authorityCandidate, "@") || strings.Contains(authorityCandidate, ":") {
++		if err != nil {
++			return nil, err
++		}
++		return link, nil
++	}
++	decoded, decErr := TryDecodeBase64(authorityCandidate)
++	if decErr != nil || !utf8.Valid(decoded) || !strings.Contains(string(decoded), ":") {
++		if err != nil {
++			return nil, err
++		}
++		return link, nil
++	}
++	decodedStr := strings.TrimSpace(string(decoded))
++	authority := decodedStr
++	if at := strings.LastIndexByte(decodedStr, '@'); at >= 0 {
++		rawCreds, hostPort := decodedStr[:at], decodedStr[at+1:]
++		if u, p, hasPass := strings.Cut(rawCreds, ":"); hasPass {
++			authority = url.UserPassword(u, p).String() + "@" + hostPort
++		} else {
++			authority = url.User(rawCreds).String() + "@" + hostPort
++		}
++	}
++	rebuilt := scheme + "://" + authority
++	if hasQuery {
++		rebuilt += "?" + rawQuery
++	}
++	if hasFrag {
++		rebuilt += "#" + frag
++	}
++	return url.Parse(rebuilt)
++}
++
++func firstNonEmptyQuery(query url.Values, keys ...string) string {
++	for _, key := range keys {
++		if val := strings.TrimSpace(query.Get(key)); val != "" {
++			return val
++		}
++	}
++	return ""
++}
++
++func parseSocksShareLink(scheme, body, line string, names map[string]int) (map[string]any, bool) {
++	link, err := parseSocksShareURI(scheme, body, line)
++	if err != nil || link == nil {
++		return nil, false
++	}
++	server := link.Hostname()
++	portStr := link.Port()
++	if server == "" || !validPortString(portStr) {
++		return nil, false
++	}
++
++	remarks := link.Fragment
++	if remarks == "" {
++		remarks = fmt.Sprintf("%s:%s", server, portStr)
++	}
++
++	query := link.Query()
++	username, password := decodeShareUserInfo(link.User)
++
++	udp := true
++	if rawUDP := query.Get("udp"); rawUDP != "" {
++		if parsed, err := strconv.ParseBool(rawUDP); err == nil {
++			udp = parsed
++		}
++	}
++
++	tlsEnabled := scheme == "socks5s" || scheme == "socks5+tls" || strings.EqualFold(query.Get("security"), "tls")
++	if rawTLS := query.Get("tls"); rawTLS != "" {
++		if parsed, err := strconv.ParseBool(rawTLS); err == nil {
++			tlsEnabled = parsed
++		}
++	}
++
++	socks := map[string]any{
++		"name":   uniqueName(names, remarks),
++		"type":   "socks5",
++		"server": server,
++		"port":   portStr,
++		"udp":    udp,
++	}
++	if username != "" {
++		socks["username"] = username
++	}
++	if password != "" {
++		socks["password"] = password
++	}
++	if tlsEnabled {
++		socks["tls"] = true
++		if rawInsecure := firstNonEmptyQuery(query, "insecure", "allowInsecure", "skip-cert-verify"); rawInsecure != "" {
++			if parsed, err := strconv.ParseBool(rawInsecure); err == nil {
++				socks["skip-cert-verify"] = parsed
++			}
++		}
++		if sni := firstNonEmptyQuery(query, "name-cert-verify", "sni", "peer"); sni != "" {
++			socks["name-cert-verify"] = sni
++		}
++		if fp := firstNonEmptyQuery(query, "fingerprint", "pcs", "pinSHA256", "fp"); fp != "" {
++			socks["fingerprint"] = fp
++		}
++	}
++	if ipVer := strings.ToLower(strings.TrimSpace(query.Get("ip-version"))); ipVer != "" {
++		switch ipVer {
++		case "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer":
++			socks["ip-version"] = ipVer
++		}
++	}
++	return socks, true
++}
+diff --git a/core/Clash.Meta/common/convert/socks_test.go b/core/Clash.Meta/common/convert/socks_test.go
+new file mode 100644
+index 00000000..caa1c2af
+--- /dev/null
++++ b/core/Clash.Meta/common/convert/socks_test.go
+@@ -0,0 +1,160 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	. "github.com/metacubex/mihomo/common/convert"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestConvertsV2Ray_SocksPlainAndURLEscaped(t *testing.T) {
++	lines := "socks5://alice:p%40ss%3Aword@1.2.3.4:1080#Home%20SOCKS\n" +
++		"socks5h://[2001:db8::1]:1081#IPv6\n" +
++		"socks://192.0.2.5:1082\n"
++
++	proxies, err := ConvertsV2Ray([]byte(lines))
++	require.NoError(t, err)
++	require.Len(t, proxies, 3)
++
++	assert.Equal(t, map[string]any{
++		"name":     "Home SOCKS",
++		"type":     "socks5",
++		"server":   "1.2.3.4",
++		"port":     "1080",
++		"username": "alice",
++		"password": "p@ss:word",
++		"udp":      true,
++	}, proxies[0])
++
++	assert.Equal(t, map[string]any{
++		"name":   "IPv6",
++		"type":   "socks5",
++		"server": "2001:db8::1",
++		"port":   "1081",
++		"udp":    true,
++	}, proxies[1])
++
++	assert.Equal(t, map[string]any{
++		"name":   "192.0.2.5:1082",
++		"type":   "socks5",
++		"server": "192.0.2.5",
++		"port":   "1082",
++		"udp":    true,
++	}, proxies[2])
++
++	for _, p := range proxies {
++		_, err := adapter.ParseProxy(p)
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_SocksFourCharUsernameNotCorrupted(t *testing.T) {
++	proxies, err := ConvertsV2Ray([]byte("socks5://abcd@1.2.3.4:1080#PlainUser"))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	assert.Equal(t, "abcd", proxies[0]["username"])
++	assert.NotContains(t, proxies[0], "password")
++
++	_, err = adapter.ParseProxy(proxies[0])
++	assert.NoError(t, err)
++}
++
++func TestConvertsV2Ray_SocksBase64UserinfoWithColonsAndSlash(t *testing.T) {
++	creds := "user:p@ss:word:???"
++	for _, encoded := range []string{
++		base64.RawURLEncoding.EncodeToString([]byte(creds)),
++		base64.URLEncoding.EncodeToString([]byte(creds)),
++	} {
++		uri := "socks5://" + encoded + "@1.2.3.4:1080#Encoded"
++		proxies, err := ConvertsV2Ray([]byte(uri))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "user", proxies[0]["username"])
++		assert.Equal(t, "p@ss:word:???", proxies[0]["password"])
++		_, err = adapter.ParseProxy(proxies[0])
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_SocksWholeBodyBase64(t *testing.T) {
++	raw := "alice:sec?ret#1:2@203.0.113.9:1080"
++	uri := "socks://" + base64.StdEncoding.EncodeToString([]byte(raw)) + "#Shadowrocket"
++	proxies, err := ConvertsV2Ray([]byte(uri))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	assert.Equal(t, "Shadowrocket", proxies[0]["name"])
++	assert.Equal(t, "socks5", proxies[0]["type"])
++	assert.Equal(t, "203.0.113.9", proxies[0]["server"])
++	assert.Equal(t, "1080", proxies[0]["port"])
++	assert.Equal(t, "alice", proxies[0]["username"])
++	assert.Equal(t, "sec?ret#1:2", proxies[0]["password"])
++
++	_, err = adapter.ParseProxy(proxies[0])
++	assert.NoError(t, err)
++}
++
++func TestConvertsV2Ray_SocksTLSAndQueryParams(t *testing.T) {
++	fp := "65b3acd7db555768304a16abb6f4366c1a0c0bb5cec81429617f0150d7d66726"
++	for _, scheme := range []string{"socks5s", "socks5+tls"} {
++		uri := scheme + "://user:pass@s.example.com:443?insecure=1&sni=cert.example.com&pcs=" + fp + "&udp=0&ip-version=ipv4#TLSNode"
++		proxies, err := ConvertsV2Ray([]byte(uri))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, map[string]any{
++			"name":             "TLSNode",
++			"type":             "socks5",
++			"server":           "s.example.com",
++			"port":             "443",
++			"username":         "user",
++			"password":         "pass",
++			"tls":              true,
++			"skip-cert-verify": true,
++			"name-cert-verify": "cert.example.com",
++			"fingerprint":      fp,
++			"udp":              false,
++			"ip-version":       "ipv4",
++		}, proxies[0])
++
++		_, err = adapter.ParseProxy(proxies[0])
++		assert.NoError(t, err)
++	}
++}
++
++func TestConvertsV2Ray_TelegramSocksAndHTTPSPreserved(t *testing.T) {
++	lines := "tg://socks?server=1.2.3.4&port=1080&user=u1&pass=p%3A1#TG1\n" +
++		"https://t.me/socks?server=5.6.7.8&port=1085&user=u2&pass=p2&udp=0\n" +
++		"https://telegram.me/socks?server=[2001:db8::2]&port=1086&remarks=TGv6\n" +
++		"https://proxy.example.com:8443#NormalHTTPS\n"
++
++	proxies, err := ConvertsV2Ray([]byte(lines))
++	require.NoError(t, err)
++	require.Len(t, proxies, 4)
++
++	assert.Equal(t, "TG1", proxies[0]["name"])
++	assert.Equal(t, "socks5", proxies[0]["type"])
++	assert.Equal(t, "1.2.3.4", proxies[0]["server"])
++	assert.Equal(t, "1080", proxies[0]["port"])
++	assert.Equal(t, "u1", proxies[0]["username"])
++	assert.Equal(t, "p:1", proxies[0]["password"])
++	assert.Equal(t, true, proxies[0]["udp"])
++
++	assert.Equal(t, "5.6.7.8:1085", proxies[1]["name"])
++	assert.Equal(t, "socks5", proxies[1]["type"])
++	assert.Equal(t, false, proxies[1]["udp"])
++
++	assert.Equal(t, "TGv6", proxies[2]["name"])
++	assert.Equal(t, "2001:db8::2", proxies[2]["server"])
++
++	assert.Equal(t, "NormalHTTPS", proxies[3]["name"])
++	assert.Equal(t, "http", proxies[3]["type"])
++	assert.Equal(t, true, proxies[3]["tls"])
++
++	for _, p := range proxies {
++		_, err := adapter.ParseProxy(p)
++		assert.NoError(t, err)
++	}
++}
+diff --git a/core/nodes.go b/core/nodes.go
+index eb4bdae9..4f913c32 100644
+--- a/core/nodes.go
++++ b/core/nodes.go
+@@ -119,7 +119,11 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 	}
+ 	mappings, yamlErr := yamlNodeMappings(text)
+ 	if len(mappings) == 0 {
+-		converted, err := convertShareLinks(text)
++		cleaned := stripURIInputComments(text)
++		if cleaned == "" {
++			return nil, 0, errors.New("no proxies found")
++		}
++		converted, err := convertShareLinks(cleaned)
+ 		if err != nil {
+ 			if yamlErr != nil && !strings.Contains(text, "://") {
+ 				return nil, 0, yamlErr
+@@ -135,6 +139,7 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 			lastErr = errors.New("missing name")
+ 			continue
+ 		}
++		normalizeNodeMapping(mapping)
+ 		delete(mapping, "dialer-proxy")
+ 		if isOverlayProxy(mapping) {
+ 			if kind, _ := mapping["type"].(string); !outbound.OverlaySupported(kind) {
+@@ -149,6 +154,10 @@ func parseNodes(text string) ([]map[string]any, int, error) {
+ 			valid = append(valid, mapping)
+ 			continue
+ 		}
++		if err := validateNodeMapping(mapping); err != nil {
++			lastErr = err
++			continue
++		}
+ 		proxy, err := adapter.ParseProxy(mapping)
+ 		if err != nil {
+ 			lastErr = err
+diff --git a/core/proxy_share.go b/core/proxy_share.go
+index 02ff03ad..73b6351c 100644
+--- a/core/proxy_share.go
++++ b/core/proxy_share.go
+@@ -627,7 +627,8 @@ func anytlsShareLink(m shareMapping) string {
+ 
+ func socksShareLink(m shareMapping) string {
+ 	scheme := "socks5"
+-	if m.str("type") == "http" {
++	isHTTP := strings.EqualFold(m.str("type"), "http")
++	if isHTTP {
+ 		scheme = "http"
+ 		if m.boolean("tls") {
+ 			scheme = "https"
+@@ -636,13 +637,26 @@ func socksShareLink(m shareMapping) string {
+ 	var user *url.Userinfo
+ 	username, password := m.str("username"), m.str("password")
+ 	if username != "" || password != "" {
+-		credential := base64.RawStdEncoding.EncodeToString([]byte(username + ":" + password))
++		raw := []byte(username + ":" + password)
++		credential := base64.RawStdEncoding.EncodeToString(raw)
+ 		if strings.Contains(credential, "/") {
+-			return ""
++			if isHTTP {
++				return ""
++			}
++			credential = base64.RawURLEncoding.EncodeToString(raw)
+ 		}
+ 		user = url.User(credential)
+ 	}
+-	return shareURL(scheme, user, m.hostPort(), url.Values{}, m.str("name"))
++	query := url.Values{}
++	if !isHTTP && m.boolean("tls") {
++		query.Set("tls", "1")
++		if m.boolean("skip-cert-verify") {
++			query.Set("insecure", "1")
++		}
++		setQuery(query, "sni", m.str("name-cert-verify"))
++		setQuery(query, "pcs", m.str("fingerprint"))
++	}
++	return shareURL(scheme, user, m.hostPort(), query, m.str("name"))
+ }
+ 
+ func mieruShareLink(m shareMapping) string {
+diff --git a/core/socks_nodes.go b/core/socks_nodes.go
+new file mode 100644
+index 00000000..1a395cfd
+--- /dev/null
++++ b/core/socks_nodes.go
+@@ -0,0 +1,89 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"math"
++	"strconv"
++	"strings"
++)
++
++func stripURIInputComments(text string) string {
++	lines := strings.Split(text, "\n")
++	kept := make([]string, 0, len(lines))
++	for _, raw := range lines {
++		line := strings.TrimSpace(raw)
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		kept = append(kept, line)
++	}
++	return strings.Join(kept, "\n")
++}
++
++func normalizeNodeMapping(mapping map[string]any) {
++	if rawType, ok := mapping["type"].(string); ok {
++		kind := strings.ToLower(strings.TrimSpace(rawType))
++		switch kind {
++		case "socks", "socks5h":
++			kind = "socks5"
++		}
++		mapping["type"] = kind
++	}
++	if rawServer, ok := mapping["server"].(string); ok {
++		server := strings.TrimSpace(rawServer)
++		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
++			server = server[1 : len(server)-1]
++		}
++		mapping["server"] = server
++	}
++}
++
++func parseNodePort(raw any) (int, bool) {
++	switch value := raw.(type) {
++	case int:
++		return value, true
++	case int64:
++		if value < math.MinInt || value > math.MaxInt {
++			return 0, false
++		}
++		return int(value), true
++	case uint64:
++		if value > math.MaxInt {
++			return 0, false
++		}
++		return int(value), true
++	case float64:
++		if math.Trunc(value) != value || value < 1 || value > 65535 {
++			return 0, false
++		}
++		return int(value), true
++	case json.Number:
++		parsed, err := strconv.Atoi(value.String())
++		return parsed, err == nil
++	case string:
++		parsed, err := strconv.Atoi(strings.TrimSpace(value))
++		return parsed, err == nil
++	default:
++		return 0, false
++	}
++}
++
++func validateNodeMapping(mapping map[string]any) error {
++	kind, _ := mapping["type"].(string)
++	if kind != "socks5" {
++		return nil
++	}
++	server, _ := mapping["server"].(string)
++	if server == "" {
++		return errors.New("socks5: server is required")
++	}
++	if strings.ContainsAny(server, " \t\r\n/") {
++		return errors.New("socks5: invalid server address")
++	}
++	port, ok := parseNodePort(mapping["port"])
++	if !ok || port < 1 || port > 65535 {
++		return errors.New("socks5: port must be between 1 and 65535")
++	}
++	return nil
++}
+diff --git a/core/socks_nodes_test.go b/core/socks_nodes_test.go
+new file mode 100644
+index 00000000..4561cfd4
+--- /dev/null
++++ b/core/socks_nodes_test.go
+@@ -0,0 +1,235 @@
++package main
++
++import (
++	"encoding/base64"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter/outbound"
++)
++
++func TestParseNodes_SocksYAMLAndNormalization(t *testing.T) {
++	cases := []struct {
++		name       string
++		input      string
++		wantName   string
++		wantServer string
++		wantPort   any
++	}{
++		{
++			name: "block yaml with socks alias",
++			input: `
++name: Home SOCKS
++type: socks
++server: 203.0.113.10
++port: 1080
++username: alice
++password: "p@ss:word"
++udp: true
++dialer-proxy: should-strip
++`,
++			wantName:   "Home SOCKS",
++			wantServer: "203.0.113.10",
++			wantPort:   1080,
++		},
++		{
++			name:       "flow map uppercase SOCKS5 and bracketed IPv6",
++			input:      `{name: IPv6 SOCKS, type: SOCKS5, server: "[2001:db8::10]", port: "1081", udp: true}`,
++			wantName:   "IPv6 SOCKS",
++			wantServer: "2001:db8::10",
++			wantPort:   "1081",
++		},
++		{
++			name:       "socks5h alias in list",
++			input:      `- {name: RemoteDNS, type: socks5h, server: proxy.example.com, port: 1082}`,
++			wantName:   "RemoteDNS",
++			wantServer: "proxy.example.com",
++			wantPort:   1082,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			proxies, invalid, err := parseNodes(tc.input)
++			if err != nil {
++				t.Fatalf("parseNodes error: %v", err)
++			}
++			if invalid != 0 || len(proxies) != 1 {
++				t.Fatalf("got len=%d invalid=%d", len(proxies), invalid)
++			}
++			got := proxies[0]
++			if got["name"] != tc.wantName || got["type"] != "socks5" || got["server"] != tc.wantServer || got["port"] != tc.wantPort {
++				t.Fatalf("unexpected mapping: %v", got)
++			}
++			if _, hasDialer := got["dialer-proxy"]; hasDialer {
++				t.Fatalf("dialer-proxy was not stripped: %v", got)
++			}
++		})
++	}
++}
++
++func TestParseNodes_SocksValidationRejectsInvalid(t *testing.T) {
++	cases := []struct {
++		name    string
++		input   string
++		wantSub string
++	}{
++		{
++			name:    "starter template with empty server",
++			input:   "name: SOCKS5\ntype: socks5\nserver: \"\"\nport: 1080\nudp: true\n",
++			wantSub: "socks5: server is required",
++		},
++		{
++			name:    "uri pasted into server field",
++			input:   "name: Bad\ntype: socks5\nserver: socks5://1.2.3.4\nport: 1080\n",
++			wantSub: "socks5: invalid server address",
++		},
++		{
++			name:    "zero port",
++			input:   "name: ZeroPort\ntype: socks5\nserver: 1.2.3.4\nport: 0\n",
++			wantSub: "socks5: port must be between 1 and 65535",
++		},
++		{
++			name:    "out of range port",
++			input:   "name: HugePort\ntype: socks5\nserver: 1.2.3.4\nport: 70000\n",
++			wantSub: "socks5: port must be between 1 and 65535",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			_, _, err := parseNodes(tc.input)
++			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
++				t.Fatalf("got err=%v, want substring %q", err, tc.wantSub)
++			}
++		})
++	}
++}
++
++func TestParseNodes_CommentedURIAndTelegramAndBase64(t *testing.T) {
++	commentedURIs := `
++# Example format: socks5://user:pass@192.0.2.1:1080#Example
++socks5://alice:p%3A1@203.0.113.5:1080#DirectURI
++tg://socks?server=203.0.113.6&port=1081&user=bob&pass=sec%3A2#TelegramURI
++https://t.me/socks?server=203.0.113.7&port=1082&remarks=TMeURI
++`
++	proxies, invalid, err := parseNodes(commentedURIs)
++	if err != nil {
++		t.Fatalf("parseNodes failed: %v", err)
++	}
++	if invalid != 0 || len(proxies) != 3 {
++		t.Fatalf("got len=%d invalid=%d", len(proxies), invalid)
++	}
++	if proxies[0]["name"] != "DirectURI" || proxies[0]["password"] != "p:1" {
++		t.Fatalf("unexpected proxy[0]: %v", proxies[0])
++	}
++	if proxies[1]["name"] != "TelegramURI" || proxies[1]["username"] != "bob" || proxies[1]["password"] != "sec:2" {
++		t.Fatalf("unexpected proxy[1]: %v", proxies[1])
++	}
++	if proxies[2]["name"] != "TMeURI" || proxies[2]["server"] != "203.0.113.7" {
++		t.Fatalf("unexpected proxy[2]: %v", proxies[2])
++	}
++
++	encoded := base64.StdEncoding.EncodeToString([]byte("socks5://198.51.100.2:1080#B64Socks\n"))
++	b64Proxies, _, err := parseNodes("# Subscription blob\n" + encoded)
++	if err != nil || len(b64Proxies) != 1 || b64Proxies[0]["name"] != "B64Socks" {
++		t.Fatalf("commented base64 failed: %v %v", b64Proxies, err)
++	}
++
++	if _, _, err := parseNodes("# only comments\n   # another comment\n"); err == nil {
++		t.Fatal("comments-only input must fail")
++	}
++}
++
++func TestSocksShareLink_SlashCredentialsAndTLSRoundTrip(t *testing.T) {
++	slashCredMapping := map[string]any{
++		"name":     "SlashCreds",
++		"type":     "socks5",
++		"server":   "203.0.113.20",
++		"port":     1080,
++		"username": "u",
++		"password": "???", // base64("u:???") == "dTo/Pz8" (contains '/')
++	}
++	gotSlash := convertShareLink(t, slashCredMapping)
++	expectShareFields(t, gotSlash, map[string]any{
++		"name":     "SlashCreds",
++		"type":     "socks5",
++		"server":   "203.0.113.20",
++		"port":     "1080",
++		"username": "u",
++		"password": "???",
++	})
++
++	fp := "65b3acd7db555768304a16abb6f4366c1a0c0bb5cec81429617f0150d7d66726"
++	tlsMapping := map[string]any{
++		"name":             "TLS SOCKS",
++		"type":             "socks5",
++		"server":           "s.example.com",
++		"port":             443,
++		"username":         "user",
++		"password":         "p:a:s:s",
++		"tls":              true,
++		"skip-cert-verify": true,
++		"name-cert-verify": "verify.example.com",
++		"fingerprint":      fp,
++	}
++	gotTLS := convertShareLink(t, tlsMapping)
++	expectShareFields(t, gotTLS, map[string]any{
++		"name":             "TLS SOCKS",
++		"type":             "socks5",
++		"server":           "s.example.com",
++		"port":             "443",
++		"username":         "user",
++		"password":         "p:a:s:s",
++		"tls":              true,
++		"skip-cert-verify": true,
++		"name-cert-verify": "verify.example.com",
++		"fingerprint":      fp,
++	})
++}
++
++func TestParseNodes_OverlayStarterTemplatesHarmonized(t *testing.T) {
++	tailscaleStarter := "name: Tailscale\ntype: tailscale\nhostname: bettbox-test\nauth-key: \"\"\naccept-routes: true\nudp: true\nstate-dir: custom/ignored\n"
++	tsProxies, _, tsErr := parseNodes(tailscaleStarter)
++	if outbound.OverlaySupported("tailscale") {
++		if tsErr != nil || len(tsProxies) != 1 {
++			t.Fatalf("tailscale starter must succeed unmodified: %v", tsErr)
++		}
++		if _, hasStateDir := tsProxies[0]["state-dir"]; hasStateDir {
++			t.Fatalf("state-dir must be stripped: %v", tsProxies[0])
++		}
++	} else if !errors.Is(tsErr, errOverlayUnsupported) {
++		t.Fatalf("expected errOverlayUnsupported without with_gvisor, got %v", tsErr)
++	}
++
++	easytierBlank := "name: EasyTier\ntype: easytier\nhostname: bettbox-test\nnetwork-name: \"\"\nnetwork-secret: \"\"\ndhcp: true\npeers:\n  - tcp://public.easytier.top:11010\nudp: true\n"
++	if outbound.OverlaySupported("easytier") {
++		if _, _, err := parseNodes(easytierBlank); err == nil {
++			t.Fatal("blank easytier network-name must be rejected")
++		}
++		easytierFilled := strings.Replace(easytierBlank, `network-name: ""`, `network-name: "my-mesh"`, 1)
++		proxies, _, err := parseNodes(easytierFilled)
++		if err != nil || len(proxies) != 1 {
++			t.Fatalf("filled easytier starter failed: %v", err)
++		}
++		// Nodes saved while the retired stealth wrapper existed must keep importing; the
++		// unknown keys are ignored and peers use the vanilla EasyTier wire protocol.
++		retired := easytierFilled + "stealth-mode: true\nstealth-window-secs: 30\n"
++		if proxies, _, err := parseNodes(retired); err != nil || len(proxies) != 1 {
++			t.Fatalf("easytier node with retired stealth keys must still parse: %v", err)
++		}
++	}
++
++	zerotierBlank := "name: ZeroTier\ntype: zerotier\nnetwork: \"\"\nudp: true\n"
++	if outbound.OverlaySupported("zerotier") {
++		if _, _, err := parseNodes(zerotierBlank); err == nil {
++			t.Fatal("blank zerotier network must be rejected")
++		}
++		zerotierFilled := strings.Replace(zerotierBlank, `network: ""`, `network: "0123456789abcdef"`, 1)
++		proxies, _, err := parseNodes(zerotierFilled)
++		if err != nil || len(proxies) != 1 {
++			t.Fatalf("filled zerotier starter failed: %v", err)
++		}
++	}
++}
+-- 
+2.47.0.windows.2
+

@@ -22,17 +22,30 @@ def release(tag, *, prerelease=False, draft=False, published="2026-12-02T00:00:0
 
 
 class PendingReleases(unittest.TestCase):
-    def test_queues_every_unmirrored_release_from_v1203_by_publication_time(self):
+    def test_builds_only_the_newest_stable_release_without_backfill(self):
         upstream = [
+            release("v1.20.5", published="2026-12-17T00:00:00Z"),
+            release("v1.20.5-pre2", prerelease=True, published="2026-12-16T00:00:00Z"),
+            release("v1.20.5-pre1", prerelease=True, published="2026-12-15T00:00:00Z"),
             release("v1.20.4", published="2026-12-06T00:00:00Z"),
-            release("v1.20.4-pre2", prerelease=True, published="2026-12-05T00:00:00Z"),
             release("v1.20.4-pre1", prerelease=True, published="2026-12-04T00:00:00Z"),
             release("v1.20.3", published="2026-12-01T16:26:08Z"),
         ]
-        self.assertEqual(
-            RELEASES.pending_tags(upstream, []),
-            ["v1.20.3", "v1.20.4-pre1", "v1.20.4-pre2", "v1.20.4"],
-        )
+        self.assertEqual(RELEASES.pending_tags(upstream, []), ["v1.20.5"])
+        self.assertEqual(RELEASES.pending_tags(upstream, [release("v1.20.3")]), ["v1.20.5"])
+
+    def test_numeric_order_wins_over_publication_order(self):
+        upstream = [
+            release("v1.20.10", published="2026-12-10T00:00:00Z"),
+            release("v1.20.9", published="2026-12-11T00:00:00Z"),
+        ]
+        self.assertEqual(RELEASES.pending_tags(upstream, []), ["v1.20.10"])
+
+    def test_nothing_pending_when_newest_stable_is_mirrored_or_only_previews_exist(self):
+        upstream = [release("v1.20.4"), release("v1.20.5"), release("v1.20.6-pre1", prerelease=True)]
+        self.assertEqual(RELEASES.pending_tags(upstream, [release("v1.20.5")]), [])
+        self.assertEqual(RELEASES.pending_tags([release("v1.20.6-pre1", prerelease=True)], []), [])
+        self.assertEqual(RELEASES.pending_tags([], []), [])
 
     def test_rollout_boundary_skips_pre_v1203_and_drafts_and_mirrored_releases(self):
         upstream = [
@@ -49,8 +62,9 @@ class PendingReleases(unittest.TestCase):
 
     def test_retries_failed_draft_and_same_tag_channel_promotion(self):
         upstream = [release("v1.20.3"), release("v1.20.4")]
+        self.assertEqual(RELEASES.pending_tags(upstream, [release("v1.20.4", draft=True)]), ["v1.20.4"])
         downstream = [release("v1.20.3", draft=True), release("v1.20.4", prerelease=True)]
-        self.assertEqual(RELEASES.pending_tags(upstream, downstream), ["v1.20.3", "v1.20.4"])
+        self.assertEqual(RELEASES.pending_tags(upstream, downstream), ["v1.20.4"])
 
     def test_a_preview_does_not_count_as_its_same_version_stable_release(self):
         downstream = [release("v1.20.4-pre1", prerelease=True)]

@@ -2,19 +2,21 @@
 set -euo pipefail
 
 # ==============================================================================
-# Patch Series Manifest (aligned with approved specs #8 and #10 on v1.20.3+)
+# Patch Series Manifest (rebased onto upstream v1.20.5; applied by apply-upstream-patches.py)
 # ==============================================================================
 PATCH_SUBJECTS=(
   # 0001-feat-core-persistent-pin.patch
   "feat(core): add optional persistent pin with auto-unfix threshold for url-test and fallback"
-  # 0002-feat-nodes-mesh-and-socks-templates.patch
-  "feat(nodes): add mesh and socks5 templates, config reference, and validation"
-  # 0003-feat-nodes-auto-group-injection.patch
-  "feat(nodes): support url-test, fallback, and load-balance group injection"
-  # 0004-feat-easytier-readiness-and-status.patch
+  # 0002-feat-nodes-socks-share-links.patch
+  "feat(nodes): add socks5 share links, import comments, and validation"
+  # 0003-feat-nodes-protocol-templates.patch
+  "feat(nodes): add protocol templates and config reference for mesh and socks5 nodes"
+  # 0004-feat-core-node-injection-guards.patch
+  "feat(core): guard node injection against provider cycles and filtered groups"
+  # 0005-feat-nodes-underlay-and-local-fronts.patch
+  "feat(nodes): add underlay-only mode, group type badges, and local front proxy chips"
+  # 0006-feat-easytier-readiness-and-status.patch
   "feat(easytier): wait for route readiness and surface connect status"
-  # 0005-feat-easytier-stealth-obfs.patch
-  "feat(easytier): add lovitus/easytier stealth v1 tunnel obfuscation"
 )
 BUILDER_LINK_SUBJECT='chore(builder): point updates and releases to lovitus/Bettbox'
 
@@ -28,7 +30,7 @@ PATCHED_FILES=(
   'core/Clash.Meta/adapter/outboundgroup/util.go'
   'core/Clash.Meta/docs/config.yaml'
   'core/Clash.Meta/hub/route/groups.go'
-  # --- Patch 0002: EasyTier / ZeroTier / Tailscale / SOCKS templates & validation ---
+  # --- Patch 0002: SOCKS share links, import comments & validation (Go) ---
   'core/Clash.Meta/common/convert/converter.go'
   'core/Clash.Meta/common/convert/socks.go'
   'core/Clash.Meta/common/convert/socks_test.go'
@@ -36,31 +38,34 @@ PATCHED_FILES=(
   'core/proxy_share.go'
   'core/socks_nodes.go'
   'core/socks_nodes_test.go'
+  # --- Patch 0003: EasyTier / ZeroTier / Tailscale / SOCKS templates & reference (Dart) ---
   'lib/pages/editor.dart'
   'lib/views/profiles/edit_node.dart'
   'lib/views/profiles/node_reference_view.dart'
   'lib/views/profiles/node_templates_data.dart'
   'lib/views/profiles/nodes.dart'
   'test/views/profiles/node_templates_test.dart'
-  # --- Patch 0003: url-test / fallback / load-balance node injection (Issue #690) ---
+  # --- Patch 0004: node injection guards (Go; also touches core/nodes.go) ---
   'core/nodes_groups.go'
   'core/nodes_groups_test.go'
+  # --- Patch 0005: underlay-only mode, badges & local front chips (Dart; also edit_node/nodes) ---
   'lib/views/profiles/node_group_binding.dart'
   'test/views/profiles/edit_node_groups_test.dart'
-  # --- Patch 0004: EasyTier route readiness & overlay connect status ---
+  # --- Patch 0006: EasyTier route readiness & overlay connect status ---
   'core/Clash.Meta/adapter/outbound/easytier.go'
   'core/Clash.Meta/adapter/outbound/easytier_readiness_test.go'
   'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go'
-  # --- Patch 0005: lovitus/easytier Stealth v1 tunnel obfuscation ---
-  'core/Clash.Meta/adapter/outbound/easytier_stealth_test.go'
-  'core/Clash.Meta/adapter/outbound/easytier_stub.go'
-  'core/Clash.Meta/component/easytier/platform.go'
-  'core/Clash.Meta/component/easytier/stealth.go'
-  'core/Clash.Meta/component/easytier/stealth_test.go'
   # --- Builder repository link rewrite ---
   'lib/common/constant.dart'
   'lib/views/about.dart'
 )
+# Rewritten by patch-app-links.sh to network-only capabilities when upstream grants cap_sys_ptrace.
+LINUX_CAP_FILES=(
+  'lib/common/system.dart'
+  'linux/packaging/deb/make_config.yaml'
+  'linux/packaging/rpm/make_config.yaml'
+)
+LINUX_NETWORK_CAPS='cap_net_admin,cap_net_bind_service,cap_net_raw=+ep'
 
 # Format: 'relative/path/to/file::fixed substring anchor'
 FEATURE_ANCHORS=(
@@ -73,27 +78,26 @@ FEATURE_ANCHORS=(
   'core/Clash.Meta/adapter/outboundgroup/urltest.go::persistentPinAutoUnfixThreshold'
   'core/Clash.Meta/adapter/outboundgroup/fallback.go::persistentPinAutoUnfixThreshold'
   'core/Clash.Meta/hub/route/groups.go::PersistentPinAware'
-  # --- Patch 0002: mesh & SOCKS template / converter anchors ---
+  # --- Patch 0002: SOCKS converter & validation anchors ---
   'core/Clash.Meta/common/convert/socks.go::func parseSocksShareLink('
   'core/socks_nodes.go::func validateNodeMapping('
+  'core/nodes.go::stripURIInputComments(text)'
+  # --- Patch 0003: protocol template & reference anchors ---
   'lib/views/profiles/node_reference_view.dart::class NodeConfigReferenceView'
   'lib/views/profiles/nodes.dart::EditorPage buildNodeEditorPage('
-  # --- Patch 0003: auto-group binding, underlay mode & cycle-prevention anchors ---
+  # --- Patch 0004: core injection guard anchors ---
+  'core/nodes_groups.go::combineGroupFilter'
+  'core/nodes_groups.go::canInsertExplicitProxy'
+  'core/nodes.go::dialerReachWithProviders('
+  # --- Patch 0005: underlay mode, scripted-aware binding & cycle-prevention anchors ---
   'lib/views/profiles/node_group_binding.dart::frontBlockedGroupsOf'
   'lib/views/profiles/node_group_binding.dart::localFrontCandidatesOf'
   'lib/views/profiles/node_group_binding.dart::underlayChipLabelOf'
-  'core/nodes_groups.go::combineGroupFilter'
-  'core/nodes_groups.go::canInsertExplicitProxy'
-  # --- Patch 0004: EasyTier readiness & connect_error status anchors ---
+  'lib/views/profiles/edit_node.dart::script: _scripted ? sanitizedBinding ?? latest.script'
+  # --- Patch 0006: EasyTier readiness & connect_error status anchors ---
   'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) waitRouteReady('
   'core/Clash.Meta/adapter/outbound/easytier.go::func (e *EasyTier) recordConnectError('
   'core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go::result.State = OverlayStarting'
-  # --- Patch 0005: EasyTier Stealth v1 obfuscation anchors ---
-  'core/Clash.Meta/component/easytier/stealth.go::type StealthConfig struct'
-  'core/Clash.Meta/component/easytier/platform.go::func ServicesWithStealth('
-  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"stealth-mode,omitempty"'
-  'core/Clash.Meta/adapter/outbound/easytier.go::func ValidateEasyTierOption('
-  "lib/views/profiles/node_templates_data.dart::key: 'stealth-mode'"
 )
 # ==============================================================================
 
@@ -113,6 +117,24 @@ if [[ "$actual_subjects" != "$expected_subjects" ]]; then
 fi
 
 expected_files="$(printf '%s\n' "${PATCHED_FILES[@]}" | LC_ALL=C sort -u)"
+if git grep -q cap_sys_ptrace "$upstream_commit" -- lib/common/system.dart; then
+  expected_files="$(printf '%s\n' "$expected_files" "${LINUX_CAP_FILES[@]}" | LC_ALL=C sort -u)"
+  for path in "${LINUX_CAP_FILES[@]}"; do
+    if ! grep -Fq "$LINUX_NETWORK_CAPS" "$path"; then
+      echo "missing network-only Linux capabilities in ${path}" >&2
+      exit 1
+    fi
+  done
+fi
+if grep -Fq cap_sys_ptrace "${LINUX_CAP_FILES[@]}"; then
+  echo 'unexpected Linux process tracing capability (cap_sys_ptrace)' >&2
+  exit 1
+fi
+# The retired lovitus/easytier stealth wrapper must not come back through the templates.
+if grep -Fq 'stealth-' lib/views/profiles/node_templates_data.dart; then
+  echo 'retired EasyTier stealth fields found in node templates' >&2
+  exit 1
+fi
 actual_files="$(git diff --name-only "${upstream_commit}..HEAD" | LC_ALL=C sort)"
 if [[ "$actual_files" != "$expected_files" ]]; then
   echo 'the patch series changed files outside the reviewed scope' >&2
