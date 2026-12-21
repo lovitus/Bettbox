@@ -103,8 +103,17 @@ jobs:
 
           # Keep the reviewed base blobs available for git am --3way on shallow clones:
           # v1.20.3 for 0001 (kept byte-identical) and v1.20.5 for the rebased 0002-0006.
-          git fetch --no-tags --depth=1 origin a8c275d9f02244dba7d959c759a7333030e857fa
-          git fetch --no-tags --depth=1 origin 1424c8088f5a5ab8b460439f0d6421bc9a263ca1
+          missing_bases=()
+          for base_sha in \
+            a8c275d9f02244dba7d959c759a7333030e857fa \
+            1424c8088f5a5ab8b460439f0d6421bc9a263ca1; do
+            if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              missing_bases+=("$base_sha")
+            fi
+          done
+          if (( ${#missing_bases[@]} > 0 )); then
+            git fetch --no-tags --depth=1 origin "${missing_bases[@]}"
+          fi
 
           shopt -s nullglob
           patches=(../patches/*.patch)
