@@ -1,27 +1,27 @@
-From 598e0046720ca9b137ef93107a87d217582db282 Mon Sep 17 00:00:00 2001
+From 4d01f0ed355d7bdfeaf14d5dcacf6a7dba15e190 Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 17:30:57 +0800
 Subject: [PATCH] feat(easytier): expose native disable-relay-data,
  disable-relay-kcp, and relay-network-whitelist flags
 
-Expose EasyTier's native [flags] relay-control options (disable_relay_data, disable_relay_kcp, relay_network_whitelist) in structured TOML rendering, EasyTierOption/stub YAML decoding, and the node editor field reference, with Go unit/WASM-runtime and Flutter tests.
+Expose EasyTier's native [flags] relay-control options (disable_relay_data, disable_relay_kcp, relay_network_whitelist) in structured TOML rendering, EasyTierOption/stub YAML decoding, and the node editor field reference with a client-only no-relay preset, with Go unit/WASM-runtime and Flutter tests.
 ---
  core/Clash.Meta/adapter/outbound/easytier.go  |   8 +
  .../adapter/outbound/easytier_relay_test.go   | 187 ++++++++++++++++++
  .../adapter/outbound/easytier_stub.go         |   4 +
  core/Clash.Meta/component/easytier/toml.go    |  13 ++
  .../component/easytier/toml_relay_test.go     |  70 +++++++
- lib/views/profiles/node_templates_data.dart   |  24 +++
- test/views/profiles/node_templates_test.dart  |  12 ++
- 7 files changed, 318 insertions(+)
+ lib/views/profiles/node_templates_data.dart   |  46 +++++
+ test/views/profiles/node_templates_test.dart  |  28 +++
+ 7 files changed, 356 insertions(+)
  create mode 100644 core/Clash.Meta/adapter/outbound/easytier_relay_test.go
  create mode 100644 core/Clash.Meta/component/easytier/toml_relay_test.go
 
 diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
-index cf4f3d6..d9d3442 100644
+index a4ac9b8..32afab7 100644
 --- a/core/Clash.Meta/adapter/outbound/easytier.go
 +++ b/core/Clash.Meta/adapter/outbound/easytier.go
-@@ -102,6 +102,10 @@ type EasyTierOption struct {
+@@ -103,6 +103,10 @@ type EasyTierOption struct {
  	SecureMode          *bool    `proxy:"secure-mode,omitempty"`
  	LocalPrivateKey     string   `proxy:"local-private-key,omitempty"`
  	LocalPublicKey      string   `proxy:"local-public-key,omitempty"`
@@ -32,7 +32,7 @@ index cf4f3d6..d9d3442 100644
  }
  
  func (o EasyTierOption) structuredConfig() easytier.Config {
-@@ -138,6 +142,10 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
+@@ -139,6 +143,10 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
  		SecureMode:          o.SecureMode,
  		LocalPrivateKey:     o.LocalPrivateKey,
  		LocalPublicKey:      o.LocalPublicKey,
@@ -366,10 +366,39 @@ index 0000000..cac99d7
 +	}
 +}
 diff --git a/lib/views/profiles/node_templates_data.dart b/lib/views/profiles/node_templates_data.dart
-index 0417b11..57948d3 100644
+index 0417b11..40c26c0 100644
 --- a/lib/views/profiles/node_templates_data.dart
 +++ b/lib/views/profiles/node_templates_data.dart
-@@ -656,6 +656,30 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+@@ -522,6 +522,28 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+           'local-private-key: "<local-base64-x25519-privkey>"\n'
+           'udp: true\n',
+     ),
++    NodePresetSpec(
++      id: 'et-client-no-relay',
++      titleZh: '纯客户端（禁中继 + 不监听）',
++      titleEn: 'Client-Only (No Relay + No Listener)',
++      summaryZh: '不监听入站并禁用所有数据/KCP/外网中继，适合移动端或低带宽设备（空闲时可自动回收内存）',
++      summaryEn:
++          'Outbound-only client with no listeners and all relay disabled, suited for mobile or metered links (eligible for idle memory reclaim)',
++      buildContent: ({required hostname, required zh}) =>
++          'name: EasyTier\n'
++          'type: easytier\n'
++          'hostname: $hostname\n'
++          'network-name: "my-mesh"\n'
++          'network-secret: "replace-with-secret"\n'
++          'dhcp: true\n'
++          'no-listener: true\n'
++          'peers:\n'
++          '  - "tcp://peer.example.com:11010"\n'
++          'disable-relay-data: true\n'
++          'disable-relay-kcp: true\n'
++          'relay-network-whitelist: ""\n'
++          'udp: true\n',
++    ),
+   ],
+   fields: [
+     const NodeFieldSpec(
+@@ -656,6 +678,30 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
        descEn: 'Disable automatic P2P hole-punching and use configured links/relays only.',
        snippet: 'disable-p2p: true',
      ),
@@ -401,10 +430,10 @@ index 0417b11..57948d3 100644
        key: 'mtu',
        category: NodeReferenceCategory.network,
 diff --git a/test/views/profiles/node_templates_test.dart b/test/views/profiles/node_templates_test.dart
-index 505b7be..a42fae0 100644
+index 505b7be..0e09ab4 100644
 --- a/test/views/profiles/node_templates_test.dart
 +++ b/test/views/profiles/node_templates_test.dart
-@@ -94,6 +94,18 @@ void main() {
+@@ -94,6 +94,34 @@ void main() {
          }
        }
      });
@@ -419,6 +448,22 @@ index 505b7be..a42fae0 100644
 +        byKey['relay-network-whitelist']?.snippet,
 +        'relay-network-whitelist: ""',
 +      );
++
++      final clientNoRelay = easytierProtocolSpec.presets.firstWhere(
++        (preset) => preset.id == 'et-client-no-relay',
++      );
++      expect(clientNoRelay.titleZh, '纯客户端（禁中继 + 不监听）');
++      expect(clientNoRelay.titleEn, 'Client-Only (No Relay + No Listener)');
++      final content = clientNoRelay.buildContent(
++        hostname: 'bettbox-test',
++        zh: false,
++      );
++      expect(content, contains('type: easytier'));
++      expect(content, contains('hostname: bettbox-test'));
++      expect(content, contains('no-listener: true'));
++      expect(content, contains('disable-relay-data: true'));
++      expect(content, contains('disable-relay-kcp: true'));
++      expect(content, contains('relay-network-whitelist: ""'));
 +    });
    });
  

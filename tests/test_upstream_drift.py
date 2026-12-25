@@ -25,7 +25,7 @@ APPLY = importlib.util.module_from_spec(APPLY_SPEC)
 APPLY_SPEC.loader.exec_module(APPLY)
 
 
-CLEAN_V1205_FILES: dict[str, str] = {
+CLEAN_V1206_FILES: dict[str, str] = {
     "core/Clash.Meta/adapter/outboundgroup/urltest.go": (
         "package outboundgroup\n\n"
         "func (u *URLTest) fast(touch bool) C.Proxy {\n"
@@ -79,17 +79,35 @@ CLEAN_V1205_FILES: dict[str, str] = {
         "func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {\n"
         "\tswitch scheme {\n"
         '\tcase "socks", "socks5", "socks5h", "http", "https":\n'
-        "\t\treturn nil, nil\n"
+        "\t\tif proxy, ok := parseSocksOrHTTPShareLine(scheme, line, names); ok {\n"
+        "\t\t\tproxies = append(proxies, proxy)\n"
+        "\t\t}\n"
         "\t}\n"
         "\treturn nil, nil\n"
         "}\n"
     ),
-    "core/nodes.go": (
-        "package main\n\n"
+    "core/Clash.Meta/common/convert/patch_compat.go": (
+        "package convert\n\n"
+        "func splitShareLinkAuthority(line string) (string, string, string, bool) {\n"
+        "\treturn \"\", \"\", line, false\n"
+        "}\n\n"
+        "func decodeShareCredentials(userinfo string) (string, string, bool) {\n"
+        "\treturn userinfo, \"\", false\n"
+        "}\n\n"
+        "func isNumericPort(port string) bool { return port != \"\" }\n"
+    ),
+    "core/profile/nodes.go": (
+        "package profile\n\n"
         "func dialerReach(dialer string, groups map[string]map[string]any, dialers map[string]string) map[string]bool {\n"
         "\treached := map[string]bool{dialer: true}\n"
         "\treturn reached\n"
         "}\n"
+    ),
+    "core/profile/nodes_import.go": (
+        "package profile\n\n"
+        "var shareLinkStart = regexp.MustCompile(`(?i)(?:socks5h?|socks)://`)\n\n"
+        "func isSubscriptionURL(scheme, link string) bool { return false }\n\n"
+        "func supportedShareScheme(scheme string) bool { return scheme == \"socks5\" }\n"
     ),
     "lib/views/profiles/edit_node.dart": (
         "class _BindingEditor extends StatelessWidget {\n"
@@ -127,15 +145,19 @@ CLEAN_V1205_FILES: dict[str, str] = {
         "\treturn nil, err\n"
         "}\n\n"
         "func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {\n"
-        "\tif err := e.ensureStarted(ctx); err != nil {\n"
+        "\trelease, err := e.acquireUse(ctx)\n"
+        "\tif err != nil {\n"
         "\t\treturn nil, err\n"
         "\t}\n"
+        "\t_ = release\n"
         "\treturn nil, nil\n"
         "}\n\n"
         "func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {\n"
-        "\tif err := e.ensureStarted(ctx); err != nil {\n"
+        "\trelease, err := e.acquireUse(ctx)\n"
+        "\tif err != nil {\n"
         "\t\treturn nil, err\n"
         "\t}\n"
+        "\t_ = release\n"
         "\treturn nil, nil\n"
         "}\n"
     ),
@@ -232,16 +254,16 @@ def status_map(report: DRIFT.DriftReport) -> dict[str, DRIFT.PatchCheckResult]:
 class CleanTreeAndReleaseGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.tree = write_tree(self.tmp / "bettbox", CLEAN_V1205_FILES)
+        self.tree = write_tree(self.tmp / "bettbox", CLEAN_V1206_FILES)
 
-    def test_clean_v1205_tree_has_zero_false_positives_and_no_network(self):
+    def test_clean_v1206_tree_has_zero_false_positives_and_no_network(self):
         with patch.object(DRIFT, "urlopen", side_effect=AssertionError("network must not be called")):
             md_path = self.tmp / "gate.md"
             json_path = self.tmp / "gate.json"
             rc = DRIFT.main([
                 "--mode", "release-gate",
                 "--pristine-dir", str(self.tree),
-                "--bettbox-ref", "v1.20.5",
+                "--bettbox-ref", "v1.20.6",
                 "--output-md", str(md_path),
                 "--json-output", str(json_path),
             ])
@@ -259,12 +281,12 @@ class SyntheticOverlapTests(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def _run_with_mutation(self, rel: str, content: str, extra: dict[str, str] | None = None) -> DRIFT.DriftReport:
-        files = dict(CLEAN_V1205_FILES)
+        files = dict(CLEAN_V1206_FILES)
         files[rel] = content
         if extra:
             files.update(extra)
         tree = write_tree(self.tmp / f"case_{abs(hash((rel, content))) % 100000}", files)
-        return DRIFT.run_release_gate(tree, ref_label="v1.20.6")
+        return DRIFT.run_release_gate(tree, ref_label="v1.20.7")
 
     def test_0001_persistent_pin_overlap(self):
         for rel, snippet in [
@@ -273,25 +295,25 @@ class SyntheticOverlapTests(unittest.TestCase):
             ("core/Clash.Meta/hub/route/groups.go", "outboundgroup.PersistentPinAware"),
         ]:
             with self.subTest(rel=rel):
-                report = self._run_with_mutation(rel, CLEAN_V1205_FILES[rel] + f"\n// {snippet}\n")
+                report = self._run_with_mutation(rel, CLEAN_V1206_FILES[rel] + f"\n// {snippet}\n")
                 by_id = status_map(report)
                 self.assertEqual(by_id["0001"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
                 self.assertEqual(by_id["0001"].recommendation, "Drop patch (adopted upstream)")
                 self.assertTrue(report.actionable)
 
     def test_0001_anchor_drift_detected(self):
-        broken_smart = CLEAN_V1205_FILES["core/Clash.Meta/adapter/outboundgroup/urltest.go"].replace(
+        broken_smart = CLEAN_V1206_FILES["core/Clash.Meta/adapter/outboundgroup/urltest.go"].replace(
             "u.fastNode = pick", "u.fastNode = pick // changed"
         )
         report = self._run_with_mutation("core/Clash.Meta/adapter/outboundgroup/urltest.go", broken_smart)
         self.assertEqual(status_map(report)["0001"].status, DRIFT.STATUS_APPLY_CONFLICT)
         self.assertTrue(report.actionable)
 
-    def test_0002_socks_share_links_overlap_legacy_and_refactored_paths(self):
+    def test_0002_socks_share_links_overlap_and_anchor_drift(self):
         cases = [
-            ("core/Clash.Meta/common/convert/converter.go", CLEAN_V1205_FILES["core/Clash.Meta/common/convert/converter.go"] + '\ncase "tg": // tg://socks\n'),
-            ("core/Clash.Meta/common/convert/converter.go", CLEAN_V1205_FILES["core/Clash.Meta/common/convert/converter.go"].replace('"socks5h"', '"socks5h", "socks5s", "socks5+tls"')),
-            ("core/profile/nodes_import.go", "package profile\nfunc stripURIInputComments(s string) string { return s }\n"),
+            ("core/Clash.Meta/common/convert/converter.go", CLEAN_V1206_FILES["core/Clash.Meta/common/convert/converter.go"] + '\ncase "tg": // tg://socks\n'),
+            ("core/Clash.Meta/common/convert/converter.go", CLEAN_V1206_FILES["core/Clash.Meta/common/convert/converter.go"].replace('"socks5h"', '"socks5h", "socks5s", "socks5+tls"')),
+            ("core/profile/nodes_import.go", CLEAN_V1206_FILES["core/profile/nodes_import.go"] + "\nfunc stripURIInputComments(s string) string { return s }\n"),
         ]
         for rel, content in cases:
             with self.subTest(rel=rel):
@@ -299,11 +321,15 @@ class SyntheticOverlapTests(unittest.TestCase):
                 self.assertEqual(status_map(report)["0002"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
                 self.assertTrue(report.actionable)
 
+        drifted_import = CLEAN_V1206_FILES["core/profile/nodes_import.go"].replace("isSubscriptionURL", "isSubLink")
+        report = self._run_with_mutation("core/profile/nodes_import.go", drifted_import)
+        self.assertEqual(status_map(report)["0002"].status, DRIFT.STATUS_APPLY_CONFLICT)
+
     def test_0003_protocol_templates_overlap(self):
         cases = [
             ("lib/views/profiles/node_reference_view.dart", "class NodeConfigReferenceView {}\n"),
-            ("lib/views/profiles/nodes.dart", CLEAN_V1205_FILES["lib/views/profiles/nodes.dart"].replace("'easytier'", "'easytier', 'socks5'")),
-            ("lib/views/profiles/edit_node.dart", CLEAN_V1205_FILES["lib/views/profiles/edit_node.dart"] + "\n// NodeProtocolSpec\n"),
+            ("lib/views/profiles/nodes.dart", CLEAN_V1206_FILES["lib/views/profiles/nodes.dart"].replace("'easytier'", "'easytier', 'socks5'")),
+            ("lib/views/profiles/edit_node.dart", CLEAN_V1206_FILES["lib/views/profiles/edit_node.dart"] + "\n// NodeProtocolSpec\n"),
         ]
         for rel, content in cases:
             with self.subTest(rel=rel):
@@ -312,11 +338,11 @@ class SyntheticOverlapTests(unittest.TestCase):
 
     def test_0004_core_injection_guards_overlap(self):
         cases = [
-            ("core/nodes.go", CLEAN_V1205_FILES["core/nodes.go"] + "\nfunc dialerReachWithProviders() {}\n"),
+            ("core/profile/nodes.go", CLEAN_V1206_FILES["core/profile/nodes.go"] + "\nfunc dialerReachWithProviders() {}\n"),
             ("core/profile/nodes.go", "package profile\nfunc combineGroupFilter() {}\n"),
             (
-                "core/nodes.go",
-                "package main\nfunc dialerReach(dialer string, raw ProxyProvider) map[string]bool { return nil }\n",
+                "core/profile/nodes.go",
+                "package profile\nfunc dialerReach(dialer string, raw ProxyProvider) map[string]bool { return nil }\n",
             ),
         ]
         for rel, content in cases:
@@ -326,15 +352,15 @@ class SyntheticOverlapTests(unittest.TestCase):
 
     def test_0005_underlay_and_local_fronts_overlap_and_anchor_drift(self):
         overlap_cases = [
-            ("lib/views/profiles/edit_node.dart", CLEAN_V1205_FILES["lib/views/profiles/edit_node.dart"] + "\n// 仅入网\n"),
+            ("lib/views/profiles/edit_node.dart", CLEAN_V1206_FILES["lib/views/profiles/edit_node.dart"] + "\n// 仅入网\n"),
             (
                 "lib/views/profiles/edit_node.dart",
-                CLEAN_V1205_FILES["lib/views/profiles/edit_node.dart"].replace(
+                CLEAN_V1206_FILES["lib/views/profiles/edit_node.dart"].replace(
                     "return Column(",
                     "final x = binding.copyWith(all: false, groups: const []); return Column(",
                 ),
             ),
-            ("lib/views/profiles/nodes.dart", CLEAN_V1205_FILES["lib/views/profiles/nodes.dart"] + "\n// localFrontCandidatesOf\n"),
+            ("lib/views/profiles/nodes.dart", CLEAN_V1206_FILES["lib/views/profiles/nodes.dart"] + "\n// localFrontCandidatesOf\n"),
         ]
         for rel, content in overlap_cases:
             with self.subTest(overlap=rel):
@@ -342,23 +368,23 @@ class SyntheticOverlapTests(unittest.TestCase):
                 self.assertEqual(status_map(report)["0005"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
 
         # Removing NodeItem / bindingOf triggers APPLY_CONFLICT anchor drift.
-        drifted_nodes = CLEAN_V1205_FILES["lib/views/profiles/nodes.dart"].replace("class NodeItem", "class RenamedTile")
+        drifted_nodes = CLEAN_V1206_FILES["lib/views/profiles/nodes.dart"].replace("class NodeItem", "class RenamedTile")
         report = self._run_with_mutation("lib/views/profiles/nodes.dart", drifted_nodes)
         self.assertEqual(status_map(report)["0005"].status, DRIFT.STATUS_APPLY_CONFLICT)
 
-    def test_0006_easytier_readiness_and_status_overlap(self):
+    def test_0006_easytier_readiness_and_status_overlap_and_anchor_drift(self):
         cases = [
-            ("core/Clash.Meta/adapter/outbound/easytier.go", CLEAN_V1205_FILES["core/Clash.Meta/adapter/outbound/easytier.go"] + "\nfunc (e *EasyTier) waitRouteReady() {}\n"),
+            ("core/Clash.Meta/adapter/outbound/easytier.go", CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier.go"] + "\nfunc (e *EasyTier) waitRouteReady() {}\n"),
             (
                 "core/Clash.Meta/adapter/outbound/easytier.go",
-                CLEAN_V1205_FILES["core/Clash.Meta/adapter/outbound/easytier.go"].replace(
+                CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier.go"].replace(
                     "return nil, nil\n}\n\nfunc (e *EasyTier) ListenPacketContext",
                     "_, _ = instance.ListRoute(ctx)\n\treturn nil, nil\n}\n\nfunc (e *EasyTier) ListenPacketContext",
                 ),
             ),
             (
                 "core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go",
-                CLEAN_V1205_FILES["core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go"].replace(
+                CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go"].replace(
                     "\treturn result",
                     "\tif len(result.Peers) == 0 { result.State = OverlayStarting }\n\treturn result",
                 ),
@@ -369,11 +395,17 @@ class SyntheticOverlapTests(unittest.TestCase):
                 report = self._run_with_mutation(rel, content)
                 self.assertEqual(status_map(report)["0006"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
 
+        drifted_et = CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier.go"].replace(
+            "e.acquireUse(ctx)", "e.ensureStarted(ctx)"
+        )
+        report = self._run_with_mutation("core/Clash.Meta/adapter/outbound/easytier.go", drifted_et)
+        self.assertEqual(status_map(report)["0006"].status, DRIFT.STATUS_APPLY_CONFLICT)
+
     def test_0007_easytier_relay_control_overlap(self):
         cases = [
-            ("core/Clash.Meta/component/easytier/toml.go", CLEAN_V1205_FILES["core/Clash.Meta/component/easytier/toml.go"] + '\n// disable_relay_data\n'),
-            ("core/Clash.Meta/adapter/outbound/easytier.go", CLEAN_V1205_FILES["core/Clash.Meta/adapter/outbound/easytier.go"] + '\n// disable-relay-kcp\n'),
-            ("core/Clash.Meta/adapter/outbound/easytier_stub.go", CLEAN_V1205_FILES["core/Clash.Meta/adapter/outbound/easytier_stub.go"] + '\n// relay-network-whitelist\n'),
+            ("core/Clash.Meta/component/easytier/toml.go", CLEAN_V1206_FILES["core/Clash.Meta/component/easytier/toml.go"] + '\n// disable_relay_data\n'),
+            ("core/Clash.Meta/adapter/outbound/easytier.go", CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier.go"] + '\n// disable-relay-kcp\n'),
+            ("core/Clash.Meta/adapter/outbound/easytier_stub.go", CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier_stub.go"] + '\n// relay-network-whitelist\n'),
         ]
         for rel, content in cases:
             with self.subTest(rel=rel):
@@ -384,8 +416,8 @@ class SyntheticOverlapTests(unittest.TestCase):
         tree = write_tree(
             self.tmp / "adopted",
             {
-                **CLEAN_V1205_FILES,
-                "core/Clash.Meta/component/easytier/toml.go": CLEAN_V1205_FILES["core/Clash.Meta/component/easytier/toml.go"]
+                **CLEAN_V1206_FILES,
+                "core/Clash.Meta/component/easytier/toml.go": CLEAN_V1206_FILES["core/Clash.Meta/component/easytier/toml.go"]
                 + "\n// relay_network_whitelist\n",
             },
         )
@@ -396,7 +428,7 @@ class SyntheticOverlapTests(unittest.TestCase):
 class MihomoUpstreamTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.bettbox = write_tree(self.tmp / "bettbox", CLEAN_V1205_FILES)
+        self.bettbox = write_tree(self.tmp / "bettbox", CLEAN_V1206_FILES)
 
     def test_clean_mihomo_reports_no_notices_or_adoptions(self):
         mihomo = write_tree(self.tmp / "mihomo_clean", CLEAN_MIHOMO_FILES)
@@ -466,7 +498,7 @@ class SyntheticDryRunConflictTests(unittest.TestCase):
 
     def test_dry_run_detects_git_am_conflict_and_fails_with_flag(self):
         # Build a synthetic git repo and 7 minimal format-patch files where 0002 conflicts.
-        base = write_tree(self.tmp / "base", CLEAN_V1205_FILES)
+        base = write_tree(self.tmp / "base", CLEAN_V1206_FILES)
         self._git(base, "init", "-q")
         self._git(base, "config", "core.autocrlf", "false")
         self._git(base, "add", "-A")
@@ -476,9 +508,9 @@ class SyntheticDryRunConflictTests(unittest.TestCase):
         patches_dir.mkdir()
         for idx, (pid, slug, _) in enumerate(DRIFT.PATCH_SPECS, start=1):
             if pid == "0002":
-                target = base / "core/nodes.go"
+                target = base / "core/profile/nodes.go"
                 target.write_text(
-                    CLEAN_V1205_FILES["core/nodes.go"].replace("return reached", "return reached // patched"),
+                    CLEAN_V1206_FILES["core/profile/nodes.go"].replace("return reached", "return reached // patched"),
                     encoding="utf-8",
                     newline="\n",
                 )
@@ -493,9 +525,9 @@ class SyntheticDryRunConflictTests(unittest.TestCase):
             )
             (patches_dir / f"{pid}-feat-{slug}.patch").write_bytes(patch_bytes)
 
-        # Now create a drifted target repo where core/nodes.go conflicts with 0002.
-        drifted_files = dict(CLEAN_V1205_FILES)
-        drifted_files["core/nodes.go"] = "package main\nfunc dialerReach(d string) { /* rewritten upstream */ }\n"
+        # Now create a drifted target repo where core/profile/nodes.go conflicts with 0002.
+        drifted_files = dict(CLEAN_V1206_FILES)
+        drifted_files["core/profile/nodes.go"] = "package profile\nfunc dialerReach(d string) { /* rewritten upstream */ }\n"
         drifted = write_tree(self.tmp / "drifted", drifted_files)
         self._git(drifted, "init", "-q")
         self._git(drifted, "config", "core.autocrlf", "false")

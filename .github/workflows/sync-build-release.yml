@@ -108,11 +108,11 @@ jobs:
           git config user.email 'actions@users.noreply.github.com'
 
           # Keep the reviewed base blobs available for git am --3way on shallow clones:
-          # v1.20.3 for 0001 (kept byte-identical) and v1.20.5 for the rebased 0002-0007.
+          # v1.20.3 for 0001 (kept byte-identical) and v1.20.6 for the rebased 0002-0007.
           missing_bases=()
           for base_sha in \
             a8c275d9f02244dba7d959c759a7333030e857fa \
-            1424c8088f5a5ab8b460439f0d6421bc9a263ca1; do
+            95850991cba269a3ddbe36f1d49cf010a37d9598; do
             if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
               missing_bases+=("$base_sha")
             fi
@@ -213,13 +213,13 @@ jobs:
           set -euo pipefail
           (
             cd source/core
-            go test -count=1 ./...
-            go test -tags with_gvisor -count=1 ./...
+            go test -count=1 ./profile/... ./...
+            go test -tags with_gvisor -count=1 ./profile/... ./...
           )
           (
             cd source/core/Clash.Meta
             go test -race -count=1 ./adapter/outboundgroup ./hub/route
-            go test -race -count=1 -run 'ConnectError|WaitRouteReady' ./adapter/outbound
+            go test -race -count=1 -run 'ConnectError|WaitRouteReady|ReadinessReclaim|EasyTierUsage' ./adapter/outbound
             go test -count=1 ./common/convert/... ./component/easytier/... ./adapter/...
             go test -tags no_easytier -count=1 ./adapter/outbound -run '^$'
             go test -tags with_gvisor ./...
@@ -512,6 +512,27 @@ jobs:
           yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${ndk_version}" >/dev/null 2>&1 || true
           echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${ndk_version}" >> "$GITHUB_ENV"
 
+      - name: Ensure Android SDK CMake 3.22.1
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=3.22.1
+          bin="$ANDROID_SDK_ROOT/cmake/$version/bin"
+          sdkmanager="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          ready() {
+            [[ -x "$bin/cmake" && -x "$bin/ninja" ]] &&
+              "$bin/cmake" --version | head -n 1 | grep -Eq "^cmake version $version(-|$)" &&
+              "$bin/ninja" --version >/dev/null
+          }
+          if ready; then exit 0; fi
+          for attempt in 1 2 3; do
+            if timeout 180 "$sdkmanager" --install "cmake;$version" </dev/null && ready; then exit 0; fi
+            if [[ $attempt != 3 ]]; then sleep $((attempt * 20)); fi
+          done
+          echo "::error::Android SDK CMake $version or Ninja unavailable after 3 attempts"
+          exit 1
+
       - name: Configure Cargo for Android
         if: matrix.platform == 'android'
         shell: bash
@@ -645,12 +666,15 @@ jobs:
           if [[ "${{ matrix.platform }}" != android ]]; then
             build
           else
-            # Retry only Maven/Gradle rate limiting (HTTP 429) with linear backoff.
             log="$RUNNER_TEMP/android-build.log"
-            for attempt in 1 2 3; do
+            # Maven Central rate limits last several minutes, so wait long enough to clear them.
+            for attempt in 1 2 3 4 5; do
               if build 2>&1 | tee "$log"; then break; fi
-              if [[ $attempt == 3 ]] || ! grep -Fq 'Received status code 429' "$log"; then exit 1; fi
-              sleep $((attempt * 60))
+              if [[ $attempt == 5 ]] || ! grep -Eq 'Received status code (408|429|500|502|503|504) |Could not (GET|HEAD) .*(Read timed out|Connection reset|Connect timed out)' "$log"; then
+                exit 1
+              fi
+              echo "::warning::Transient Android dependency download failure, retrying after $((attempt * 180))s"
+              sleep $((attempt * 180))
             done
           fi
 
@@ -813,6 +837,7 @@ jobs:
     if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         arch: [arm64, amd64]
         standard: [false, true]
@@ -1016,7 +1041,7 @@ jobs:
 
           ### Platform and signing status
 
-          The default (slim) edition uses filenames without an edition marker. To use EasyTier, Tailscale, ZeroTier, fake-tcp or gVisor, choose a file with the `standard` marker.
+          The default (slim) edition uses filenames without an edition marker. To use EasyTier, Tailscale, ZeroTier, Naive, fake-tcp or gVisor, choose a file with the `standard` marker.
 
           - **Android**: eight APKs covering `arm64-v8a`, `x86_64`, `armeabi-v7a` and `universal` for both editions, signed with this repository's persistent keystore (certificate SHA-256: `{android_sha}`).
           - **Windows**: six **unsigned** installers (`amd64`, `arm64` and `amd64-compatible` in each edition) and two **unsigned** slim portable ZIPs (`amd64` and `amd64-compatible`).

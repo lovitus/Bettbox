@@ -1,6 +1,6 @@
 # Bettbox Mesh & Persistent-Pin Builder
 
-这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 的最新正式版（当前基线 `v1.20.5`），按顺序应用七个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
+这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 的最新正式版（当前基线 `v1.20.6`），按顺序应用七个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
 
 应用内的 GitHub 入口、检查更新接口与安装包自动下载校验均指向：
 
@@ -8,15 +8,15 @@ https://github.com/lovitus/Bettbox
 
 ## 补丁边界
 
-仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的七个模块化 `git format-patch` 补丁（0002 起基于 `v1.20.5` 生成），由 `scripts/apply-upstream-patches.py` 统一应用：
+仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的七个模块化 `git format-patch` 补丁（0002 起基于 `v1.20.6` 生成），由 `scripts/apply-upstream-patches.py` 统一应用：
 
 1. `0001-feat-core-persistent-pin.patch` — 移植 [MetaCubeX/mihomo PR #2627](https://github.com/MetaCubeX/mihomo/pull/2627) 的完整功能：在仍有存活节点时避免选择超时节点，并为 `url-test` 与 `fallback` 代理组提供 `persistent-pin`、`pin-unhealthy-log-interval` 和 `persistent-pin-auto-unfix-threshold`。补丁字节保持不变，应用脚本仅针对已审核的上游改动做唯一匹配的适配并 `--amend` 回同一提交：`v1.20.5` 的 SmartPick 钩子移到固定节点处理之后（且仅接受存活节点）、`v1.20.4` 起 `fallback` 中重复且无锁读取的 `firstAliveProxy` 块被移除、`keep-fixed` 测速分支内加入 `PersistentPinAware` 保护。
-2. `0002-feat-nodes-socks-share-links.patch`（Go）— 解析 `socks5://`、`socks5s://` / `socks5+tls://` 与 Telegram SOCKS 分享链接，导出带 TLS 参数的 SOCKS5 链接，导入时忽略 `#` 注释行（接入上游 `convertShareLinks`），并校验 SOCKS 节点的服务器与端口。
+2. `0002-feat-nodes-socks-share-links.patch`（Go）— 基于上游 `patch_compat.go` 与 `core/profile/` 扩展 `socks5s://` / `socks5+tls://`、Shadowrocket 整段 Base64 与 Telegram SOCKS（`tg://socks`、`https://{t.me,telegram.me,telegram.dog}/socks`）分享链接解析，导出带 TLS 参数的 SOCKS5 链接，导入时忽略 `#` 注释行，并校验 SOCKS 节点的服务器与端口。
 3. `0003-feat-nodes-protocol-templates.patch`（Dart）— 在 WARP 同级提供 EasyTier、ZeroTier、Tailscale 与 SOCKS 新建入口、可编辑本地化模板，以及节点编辑器内的字段参考页/侧栏。
 4. `0004-feat-core-node-injection-guards.patch`（Go）— 内核侧防护：经由 proxy-provider `dialer-proxy` 的前置环路、对 include-all/filter 代理组（任意类型）以精确名称过滤加入、与 provider 节点重名时跳过直接插入。
 5. `0005-feat-nodes-underlay-and-local-fronts.patch`（Dart）— 非托管与脚本配置下的「仅入网 / 待用前置」模式、`url-test`/`fallback`/`load-balance` 类型角标、始终显示的分组编辑器、本机节点一键前置以及传递性前置环路拦截（保存时同时清洗按配置或全局脚本的绑定）；新增组网节点默认仅入网，本机前置节点生效时不再误报「前置缺失」。上游 `v1.20.4` 已放开注入代理组类型、托管模式已支持库节点前置，这两部分直接沿用上游实现。
 6. `0006-feat-easytier-readiness-and-status.patch` — 在 EasyTier 冷启动拨号与手动激活时等待 OSPF 对端路由及 DHCP 虚拟 IPv4 就绪，并在对端尚未连通前维持 `starting` 状态与节流的 `connect_error` 诊断提示。
-7. `0007-feat-easytier-relay-control.patch` — 暴露 EasyTier 原生 `[flags]` 中继控制选项 `disable-relay-data`、`disable-relay-kcp` 与 `relay-network-whitelist`（显式设为空字符串 `""` 禁止为外部网络中继，省略保持默认），并在节点编辑器字段参考中补充说明与模板片段。
+7. `0007-feat-easytier-relay-control.patch` — 暴露 EasyTier 原生 `[flags]` 中继控制选项 `disable-relay-data`、`disable-relay-kcp` 与 `relay-network-whitelist`（显式设为空字符串 `""` 禁止为外部网络中继，省略保持默认），并在节点编辑器中补充字段参考与「纯客户端（禁中继 + 不监听）」场景模板。
 
 原 `stealth` 混淆补丁已删除：[lovitus/easytier](https://github.com/lovitus/easytier) v4 在 `tcp://` / `udp://` 上与官方协议兼容，现有 `tcp://…:11010` 对端无需修改；节点中残留的 `stealth-mode` 等字段会被忽略，建议手动删除。
 
@@ -24,7 +24,7 @@ https://github.com/lovitus/Bettbox
 
 ## 自动化与验证门禁
 
-定时工作流（`follow-upstream-releases.yml`，仅在 `main` 上触发构建）每天检查上游最新的正式版，若尚未镜像则只构建这一个版本，不再逐个补齐旧版本或预发布版；也可通过 `sync-build-release.yml` 手动触发指定 `upstream_tag` 或运行 `validation_only=true` 预验收。
+定时工作流（`follow-upstream-releases.yml`，仅在 `main` 上触发构建）每天检查上游最新的正式版，若尚未镜像则只构建这一个版本，不再逐个补齐旧版本或预发布版；也可通过 `sync-build-release.yml` 手动触发指定 `upstream_tag` 或运行 `validation_only=true` 预验收。针对已证实的瞬时构建故障（托管 Runner 无法分配或 Android Maven Central HTTP 429），`retry-release.yml`（`scripts/retry_release.py`）会自动延迟重试失败任务。
 
 每次构建依次通过以下门禁：
 
@@ -59,7 +59,7 @@ https://github.com/lovitus/Bettbox
 | Linux | amd64 / amd64 compatible | ubuntu-22.04 |
 | Linux | arm64 | ubuntu-24.04-arm |
 
-每个目标均同时构建默认精简版与带 `standard` 标记的完整版（含 EasyTier、Tailscale、ZeroTier、fake-tcp 与 gVisor）。全部目标（含 Compatible）使用 Go 1.25.x，以支持上游 `setup.dart` 设置的 `GOEXPERIMENT=nogreenteagc`；Windows/Linux Compatible 仍使用 `GOAMD64=v1`。
+每个目标均同时构建默认精简版与带 `standard` 标记的完整版（含 EasyTier、Tailscale、ZeroTier、Naive、fake-tcp 与 gVisor）。全部目标（含 Compatible）使用 Go 1.25.x，以支持上游 `setup.dart` 设置的 `GOEXPERIMENT=nogreenteagc`；Windows/Linux Compatible 仍使用 `GOAMD64=v1`。
 
 ## 签名策略与 Repository Secrets
 

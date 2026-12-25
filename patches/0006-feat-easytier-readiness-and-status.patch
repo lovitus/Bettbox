@@ -1,22 +1,22 @@
-From cf976e883d697c08a7aef4a8be2b1bdc46927838 Mon Sep 17 00:00:00 2001
+From c7d3bce23d033fa68be0be6e554dd6ed416b683b Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
-Date: Fri, 4 Dec 2026 14:50:00 +0800
+Date: Fri, 25 Dec 2026 12:15:43 +0800
 Subject: [PATCH] feat(easytier): wait for route readiness and surface connect
  status
 
-Wait for OSPF peer route and DHCP IPv4 readiness on cold DialContext, ListenPacketContext, and overlayActivate calls, and keep overlayStatus in starting state with throttled connect_error diagnostics until peers and IPv4 are ready.
+Wait for OSPF peer route and DHCP IPv4 readiness on cold DialContext, ListenPacketContext, and overlayActivate calls after acquiring usage leases, clear connect errors on init, and keep overlayStatus in starting state with throttled connect_error diagnostics until peers and IPv4 are ready.
 ---
- core/Clash.Meta/adapter/outbound/easytier.go  | 315 ++++++++++++++++--
- .../outbound/easytier_readiness_test.go       | 133 ++++++++
+ core/Clash.Meta/adapter/outbound/easytier.go  | 317 ++++++++++++++++--
+ .../outbound/easytier_readiness_test.go       | 222 ++++++++++++
  .../outbound/patch_overlay_easytier.go        |  21 +-
- 3 files changed, 439 insertions(+), 30 deletions(-)
+ 3 files changed, 529 insertions(+), 31 deletions(-)
  create mode 100644 core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
 
 diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
-index 76d0933f..cf4f3d6e 100644
+index 225e9b2..a4ac9b8 100644
 --- a/core/Clash.Meta/adapter/outbound/easytier.go
 +++ b/core/Clash.Meta/adapter/outbound/easytier.go
-@@ -4,14 +4,17 @@ package outbound
+@@ -4,12 +4,14 @@ package outbound
  
  import (
  	"context"
@@ -30,11 +30,8 @@ index 76d0933f..cf4f3d6e 100644
 +	"strconv"
  	"strings"
  	"sync"
-+	"sync/atomic"
- 	"time"
- 
- 	"github.com/metacubex/mihomo/component/easytier"
-@@ -25,33 +28,45 @@ import (
+ 	"sync/atomic"
+@@ -26,34 +28,46 @@ import (
  )
  
  const (
@@ -74,6 +71,7 @@ index 76d0933f..cf4f3d6e 100644
 -	instance   *corehost.Instance
 -	loopErr    error
 -	unregister func()
+-	usage      atomic.Pointer[easyTierUsage]
 +	option          EasyTierOption
 +	configTOML      string
 +	stateDir        string
@@ -98,18 +96,20 @@ index 76d0933f..cf4f3d6e 100644
 +	routeReady      atomic.Bool
 +	probeRouteReady func(context.Context, *corehost.Instance) bool
 +	unregister      func()
++	usage           atomic.Pointer[easyTierUsage]
  }
  
  type EasyTierOption struct {
-@@ -286,6 +301,7 @@ func (e *EasyTier) loop() {
+@@ -296,6 +310,8 @@ func (e *EasyTier) loop() {
  }
  
  func (e *EasyTier) init() error {
 +	e.routeReady.Store(false)
++	e.clearConnectError()
  	if err := os.MkdirAll(e.stateDir, 0o755); err != nil {
  		return fmt.Errorf("easytier: create state-dir: %w", err)
  	}
-@@ -369,8 +385,22 @@ func (e *EasyTier) serve() string {
+@@ -385,8 +401,22 @@ func (e *EasyTier) serve() string {
  				return "instance stopped"
  			}
  			switch event.Kind {
@@ -133,7 +133,7 @@ index 76d0933f..cf4f3d6e 100644
  			default:
  				log.Debugln("[EasyTier](%s) %s: %s", e.Name(), event.Kind, event.Message)
  			}
-@@ -445,10 +475,234 @@ func (e *EasyTier) resolveIPv4(ctx context.Context, host string) (netip.Addr, er
+@@ -461,6 +491,221 @@ func (e *EasyTier) resolveIPv4(ctx context.Context, host string) (netip.Addr, er
  	return ips[0], nil
  }
  
@@ -353,9 +353,12 @@ index 76d0933f..cf4f3d6e 100644
 +}
 +
  func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
- 	if err = e.ensureStarted(ctx); err != nil {
- 		return nil, err
- 	}
+ 	release, err := e.acquireUse(ctx)
+ 	if err != nil {
+@@ -471,6 +716,15 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
+ 			release()
+ 		}
+ 	}()
 +	instance, err := e.currentInstance()
 +	if err != nil {
 +		return nil, err
@@ -368,7 +371,7 @@ index 76d0933f..cf4f3d6e 100644
  	host := metadata.Host
  	if host == "" && metadata.DstIP.IsValid() {
  		host = metadata.DstIP.String()
-@@ -457,10 +711,6 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
+@@ -479,10 +733,6 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
  	if err != nil {
  		return nil, err
  	}
@@ -379,10 +382,10 @@ index 76d0933f..cf4f3d6e 100644
  	address := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", metadata.DstPort))
  	conn, err := instance.Dial(ctx, "tcp4", address)
  	if err != nil {
-@@ -476,13 +726,18 @@ func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata
- 	if err = e.ensureStarted(ctx); err != nil {
- 		return nil, err
- 	}
+@@ -504,13 +754,18 @@ func (e *EasyTier) ListenPacketContext(ctx context.Context, metadata *C.Metadata
+ 			release()
+ 		}
+ 	}()
 -	if err = e.ResolveUDP(ctx, metadata); err != nil {
 -		return nil, err
 -	}
@@ -401,7 +404,7 @@ index 76d0933f..cf4f3d6e 100644
  	pc, err := instance.ListenPacket("udp4", ":0")
  	if err != nil {
  		return nil, err
-@@ -530,10 +785,12 @@ func (e *EasyTier) Close() error {
+@@ -559,10 +814,12 @@ func (e *EasyTier) Close() error {
  		e.readyCh = nil
  	}
  	e.startMu.Unlock()
@@ -416,10 +419,10 @@ index 76d0933f..cf4f3d6e 100644
  	e.mu.Lock()
 diff --git a/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
 new file mode 100644
-index 00000000..44f73acd
+index 0000000..9988dcb
 --- /dev/null
 +++ b/core/Clash.Meta/adapter/outbound/easytier_readiness_test.go
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,222 @@
 +//go:build !no_easytier
 +
 +package outbound
@@ -553,8 +556,97 @@ index 00000000..44f73acd
 +		t.Fatalf("expected DeadlineExceeded, got %v", err)
 +	}
 +}
++
++func TestEasyTierReadinessReclaimInterplay(t *testing.T) {
++	oldIdle, oldPeak := easyTierReclaimIdle, easyTierReclaimMinPeak
++	t.Cleanup(func() { easyTierReclaimIdle, easyTierReclaimMinPeak = oldIdle, oldPeak })
++	easyTierReclaimIdle, easyTierReclaimMinPeak = time.Millisecond, 1
++
++	et := newTestEasyTierForReadiness(t, []string{"tcp://203.0.113.10:11010"}, true, "")
++	var probes atomic.Int32
++	var ready atomic.Bool
++	ready.Store(true)
++	et.probeRouteReady = func(context.Context, *corehost.Instance) bool {
++		probes.Add(1)
++		return ready.Load()
++	}
++
++	// Warm path caches routeReady=true.
++	if err := et.waitRouteReady(context.Background(), nil, time.Second); err != nil {
++		t.Fatalf("initial waitRouteReady failed: %v", err)
++	}
++	if !et.routeReady.Load() || probes.Load() != 1 {
++		t.Fatalf("expected cached routeReady after 1 probe, got ready=%v probes=%d", et.routeReady.Load(), probes.Load())
++	}
++
++	// Idle reclaim shutdown must reset routeReady so post-reclaim cold dials wait cleanly again.
++	if err := et.shutdown(); err != nil {
++		t.Fatalf("shutdown failed: %v", err)
++	}
++	if et.routeReady.Load() {
++		t.Fatal("expected shutdown() to reset routeReady to false")
++	}
++
++	// While a dial holds a usage lease during waitRouteReady, reclaim must stay blocked;
++	// releasing the lease on wait error (DialContext/ListenPacketContext defer path) re-enables reclaim.
++	u := newEasyTierUsage()
++	et.replaceUsage(u)
++	ready.Store(false)
++	probes.Store(0)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	waitErrCh := make(chan error, 1)
++	enteredWait := make(chan struct{})
++	var notifyOnce atomic.Bool
++	et.probeRouteReady = func(context.Context, *corehost.Instance) bool {
++		probes.Add(1)
++		if notifyOnce.CompareAndSwap(false, true) {
++			close(enteredWait)
++		}
++		return ready.Load()
++	}
++
++	go func() {
++		ok, _ := u.tryAcquire()
++		if !ok {
++			waitErrCh <- errors.New("tryAcquire failed")
++			return
++		}
++		var err error
++		defer func() {
++			if err != nil {
++				u.release()
++			}
++		}()
++		if err = et.waitRouteReady(ctx, nil, 5*time.Second); err != nil {
++			waitErrCh <- err
++			return
++		}
++		u.release()
++		waitErrCh <- nil
++	}()
++
++	<-enteredWait
++	if u.beginReclaim(time.Now().Add(time.Hour)) {
++		t.Fatal("reclaim must not trigger while a dial is waiting for route readiness")
++	}
++
++	cancel()
++	if err := <-waitErrCh; !errors.Is(err, context.Canceled) {
++		t.Fatalf("expected context.Canceled, got %v", err)
++	}
++	if probes.Load() == 0 {
++		t.Fatal("expected post-shutdown waitRouteReady to re-probe")
++	}
++	if !u.beginReclaim(time.Now().Add(time.Second)) {
++		t.Fatal("expected usage lease to be released on waitRouteReady error so reclaim can proceed")
++	}
++	u.finish()
++}
 diff --git a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
-index 9f35fd56..00ebda66 100644
+index 9f35fd5..00ebda6 100644
 --- a/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
 +++ b/core/Clash.Meta/adapter/outbound/patch_overlay_easytier.go
 @@ -46,7 +46,15 @@ func (e *EasyTier) overlayActivate(ctx context.Context) error {

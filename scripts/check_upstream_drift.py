@@ -430,6 +430,25 @@ def _check_0002_socks_share_links(root: Path, res: PatchCheckResult) -> None:
                 rel,
             )
 
+    if res.overlap_detected:
+        return
+
+    # Verify structural anchors in v1.20.6+ core/profile/nodes_import.go.
+    nodes_import_rel = "core/profile/nodes_import.go"
+    nodes_import = read_text_lf(root / nodes_import_rel)
+    if nodes_import is None:
+        res.mark_conflict(f"Expected file missing: `{nodes_import_rel}`", nodes_import_rel)
+    else:
+        missing = [
+            a for a in ("shareLinkStart", "isSubscriptionURL", "supportedShareScheme")
+            if a not in nodes_import
+        ]
+        if missing:
+            res.mark_conflict(
+                f"`{nodes_import_rel}` is missing expected anchor(s): {', '.join(missing)}",
+                nodes_import_rel,
+            )
+
 
 def _check_0003_protocol_templates(root: Path, res: PatchCheckResult) -> None:
     profiles_dir = root / "lib/views/profiles"
@@ -621,6 +640,23 @@ def _check_0006_easytier_readiness_and_status(root: Path, res: PatchCheckResult)
                         f"Pristine `{ov_rel}` `overlayStatus` now defers `OverlayConnected` until after `ListRoute`",
                         ov_rel,
                     )
+
+    if res.overlap_detected:
+        return
+
+    # Verify structural anchors in v1.20.6+ easytier.go (idle reclaim acquireUse hooks).
+    if et_text is None:
+        res.mark_conflict(f"Expected file missing: `{et_rel}`", et_rel)
+    else:
+        missing_et = [
+            a for a in ("acquireUse(", "func (e *EasyTier) DialContext(", "func (e *EasyTier) ListenPacketContext(")
+            if a not in et_text
+        ]
+        if missing_et:
+            res.mark_conflict(
+                f"`{et_rel}` is missing expected anchor(s): {', '.join(missing_et)}",
+                et_rel,
+            )
 
 
 def _check_0007_easytier_relay_control(root: Path, res: PatchCheckResult) -> None:

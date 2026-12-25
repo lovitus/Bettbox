@@ -1,4 +1,4 @@
-From d609e5521476a01a0912cb98056c8018f5dfa45b Mon Sep 17 00:00:00 2001
+From 1c6fd538887a4b8c4840503bae8c2972b8480341 Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 16:04:28 +0800
 Subject: [PATCH] feat(nodes): add underlay-only mode, group type badges, and
@@ -15,7 +15,7 @@ Unmanaged and scripted profile bindings get an explicit underlay / front-only ch
  create mode 100644 test/views/profiles/edit_node_groups_test.dart
 
 diff --git a/lib/views/profiles/edit_node.dart b/lib/views/profiles/edit_node.dart
-index 96762019..2d88230a 100644
+index cb6b59e..08b6374 100644
 --- a/lib/views/profiles/edit_node.dart
 +++ b/lib/views/profiles/edit_node.dart
 @@ -12,6 +12,7 @@ import 'package:bett_box/widgets/widgets.dart';
@@ -231,7 +231,7 @@ index 96762019..2d88230a 100644
        }
      });
      unawaited(_loadManaged());
-@@ -473,21 +540,38 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+@@ -469,21 +536,38 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
    };
  
    Future<void> _handlePickFront() async {
@@ -278,7 +278,7 @@ index 96762019..2d88230a 100644
      });
    }
  
-@@ -647,7 +731,29 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+@@ -643,7 +727,29 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
              ),
            ],
            selected: _role,
@@ -309,7 +309,7 @@ index 96762019..2d88230a 100644
          ),
          Padding(
            padding: const EdgeInsets.fromLTRB(8, 10, 8, 0),
-@@ -710,6 +816,34 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+@@ -706,6 +812,34 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
    List<Widget> _buildProfile(Profile profile, List<Group> groups) {
      final binding = _binding;
      final landing = _role == NodeRole.landing;
@@ -344,7 +344,7 @@ index 96762019..2d88230a 100644
      return [
        _buildSwitch(
          title: appLocalizations.injectNode,
-@@ -724,27 +858,36 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
+@@ -720,27 +854,36 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
        if (binding != null) ...[
          const SizedBox(height: 12),
          _buildCard(
@@ -404,7 +404,7 @@ index 96762019..2d88230a 100644
      ];
 diff --git a/lib/views/profiles/node_group_binding.dart b/lib/views/profiles/node_group_binding.dart
 new file mode 100644
-index 00000000..8378d746
+index 0000000..8378d74
 --- /dev/null
 +++ b/lib/views/profiles/node_group_binding.dart
 @@ -0,0 +1,239 @@
@@ -648,7 +648,7 @@ index 00000000..8378d746
 +      : binding.copyWith(groups: filtered);
 +}
 diff --git a/lib/views/profiles/nodes.dart b/lib/views/profiles/nodes.dart
-index 41ee276f..bbd79013 100644
+index 41ee276..bbd7901 100644
 --- a/lib/views/profiles/nodes.dart
 +++ b/lib/views/profiles/nodes.dart
 @@ -16,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -772,7 +772,7 @@ index 41ee276f..bbd79013 100644
                              .read(nodesProvider.notifier)
 diff --git a/test/views/profiles/edit_node_groups_test.dart b/test/views/profiles/edit_node_groups_test.dart
 new file mode 100644
-index 00000000..125dd5e7
+index 0000000..125dd5e
 --- /dev/null
 +++ b/test/views/profiles/edit_node_groups_test.dart
 @@ -0,0 +1,702 @@

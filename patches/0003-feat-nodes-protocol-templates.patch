@@ -1,4 +1,4 @@
-From 6470fd00411414b984bc33c64c14ffcf5eafbc45 Mon Sep 17 00:00:00 2001
+From ea728c4311ab2bc8f3b53135894f38f30e235625 Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 15:54:56 +0800
 Subject: [PATCH] feat(nodes): add protocol templates and config reference for
@@ -18,7 +18,7 @@ Replace the fixed overlay starter list with spec-driven EasyTier, ZeroTier, Tail
  create mode 100644 test/views/profiles/node_templates_test.dart
 
 diff --git a/lib/pages/editor.dart b/lib/pages/editor.dart
-index b2386603..9c077f88 100644
+index b238660..9c077f8 100644
 --- a/lib/pages/editor.dart
 +++ b/lib/pages/editor.dart
 @@ -26,6 +26,17 @@ part 'editor/find_panel.dart';
@@ -414,7 +414,7 @@ index b2386603..9c077f88 100644
          ),
        ),
 diff --git a/lib/views/profiles/edit_node.dart b/lib/views/profiles/edit_node.dart
-index 5366968c..96762019 100644
+index d5573f9..cb6b59e 100644
 --- a/lib/views/profiles/edit_node.dart
 +++ b/lib/views/profiles/edit_node.dart
 @@ -421,31 +421,27 @@ class EditNodeViewState extends ConsumerState<EditNodeView> {
@@ -470,7 +470,7 @@ index 5366968c..96762019 100644
    Future<void> handleDelete() async {
 diff --git a/lib/views/profiles/node_reference_view.dart b/lib/views/profiles/node_reference_view.dart
 new file mode 100644
-index 00000000..8b9cb741
+index 0000000..8b9cb74
 --- /dev/null
 +++ b/lib/views/profiles/node_reference_view.dart
 @@ -0,0 +1,465 @@
@@ -941,7 +941,7 @@ index 00000000..8b9cb741
 +}
 diff --git a/lib/views/profiles/node_templates_data.dart b/lib/views/profiles/node_templates_data.dart
 new file mode 100644
-index 00000000..0417b11b
+index 0000000..0417b11
 --- /dev/null
 +++ b/lib/views/profiles/node_templates_data.dart
 @@ -0,0 +1,1182 @@
@@ -2128,7 +2128,7 @@ index 00000000..0417b11b
 +  };
 +}
 diff --git a/lib/views/profiles/nodes.dart b/lib/views/profiles/nodes.dart
-index 198430c8..41ee276f 100644
+index 198430c..41ee276 100644
 --- a/lib/views/profiles/nodes.dart
 +++ b/lib/views/profiles/nodes.dart
 @@ -16,6 +16,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -2361,7 +2361,7 @@ index 198430c8..41ee276f 100644
          ),
 diff --git a/test/views/profiles/node_templates_test.dart b/test/views/profiles/node_templates_test.dart
 new file mode 100644
-index 00000000..505b7be7
+index 0000000..505b7be
 --- /dev/null
 +++ b/test/views/profiles/node_templates_test.dart
 @@ -0,0 +1,274 @@

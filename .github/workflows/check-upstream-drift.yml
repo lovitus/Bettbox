@@ -53,11 +53,11 @@ jobs:
           git -C "$bettbox_dir" fetch --depth=1 origin "$BETTBOX_REF"
           git -C "$bettbox_dir" checkout --detach FETCH_HEAD
 
-          # Fetch reviewed patch base commits for 3-way dry-run apply (v1.20.3 for 0001, v1.20.5 for 0002-0007).
+          # Fetch reviewed patch base commits for 3-way dry-run apply (v1.20.3 for 0001, v1.20.6 for 0002-0007).
           missing_bases=()
           for base_sha in \
             a8c275d9f02244dba7d959c759a7333030e857fa \
-            1424c8088f5a5ab8b460439f0d6421bc9a263ca1; do
+            95850991cba269a3ddbe36f1d49cf010a37d9598; do
             if ! git -C "$bettbox_dir" cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
               missing_bases+=("$base_sha")
             fi

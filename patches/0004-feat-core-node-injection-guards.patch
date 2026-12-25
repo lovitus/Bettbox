@@ -1,23 +1,23 @@
-From 9b9686f3feac587a1aed3b94508683e8b5b67e04 Mon Sep 17 00:00:00 2001
+From 8bb79a565988a7e2abfeedbabf85fb8e2aa328d0 Mon Sep 17 00:00:00 2001
 From: lovitus <14361541+lovitus@users.noreply.github.com>
-Date: Fri, 18 Dec 2026 15:55:54 +0800
+Date: Fri, 25 Dec 2026 12:14:25 +0800
 Subject: [PATCH] feat(core): guard node injection against provider cycles and
  filtered groups
 
 Extend the front-proxy cycle check through proxy-provider dialers and include-all exclusions, add explicitly bound nodes to filtered and include-all groups of any type via an exact-name filter, and skip direct insertion when a group's members would collide with a provider proxy name.
 ---
- core/nodes.go             |  27 ++++-
- core/nodes_groups.go      | 121 ++++++++++++++++++++
- core/nodes_groups_test.go | 233 ++++++++++++++++++++++++++++++++++++++
+ core/profile/nodes.go             |  27 +++-
+ core/profile/nodes_groups.go      | 121 ++++++++++++++++
+ core/profile/nodes_groups_test.go | 233 ++++++++++++++++++++++++++++++
  3 files changed, 377 insertions(+), 4 deletions(-)
- create mode 100644 core/nodes_groups.go
- create mode 100644 core/nodes_groups_test.go
+ create mode 100644 core/profile/nodes_groups.go
+ create mode 100644 core/profile/nodes_groups_test.go
 
-diff --git a/core/nodes.go b/core/nodes.go
-index 4f913c32..0801d74c 100644
---- a/core/nodes.go
-+++ b/core/nodes.go
-@@ -356,6 +356,8 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+diff --git a/core/profile/nodes.go b/core/profile/nodes.go
+index 802e141..7731746 100644
+--- a/core/profile/nodes.go
++++ b/core/profile/nodes.go
+@@ -416,6 +416,8 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
  	for _, name := range names {
  		isNode[name] = true
  	}
@@ -26,7 +26,7 @@ index 4f913c32..0801d74c 100644
  	for index, node := range nodes {
  		name := names[index]
  		if name == "" {
-@@ -387,7 +389,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+@@ -447,7 +449,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
  		}
  		var blocked map[string]bool
  		if dialer != "" {
@@ -35,7 +35,7 @@ index 4f913c32..0801d74c 100644
  			if blocked[name] {
  				dialer = ""
  				blocked = nil
-@@ -398,9 +400,11 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+@@ -458,9 +460,11 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
  			dialers[name] = dialer
  		}
  		targets := map[string]bool{}
@@ -47,7 +47,7 @@ index 4f913c32..0801d74c 100644
  			}
  		}
  		if node.Beside != "" {
-@@ -433,7 +437,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+@@ -493,7 +497,7 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
  				}
  			}
  		}
@@ -56,7 +56,7 @@ index 4f913c32..0801d74c 100644
  		for _, group := range raw.ProxyGroup {
  			current, ok := groupName(group)
  			if !ok {
-@@ -443,17 +447,32 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
+@@ -503,17 +507,32 @@ func patchNodes(raw *config.RawConfig, nodes []PatchNode) {
  			switch {
  			case scripted && (includeAll || groupHasMember(group, name)):
  			case targets[current] && !includeAll:
@@ -91,13 +91,13 @@ index 4f913c32..0801d74c 100644
  			}
  		}
  		proxyNames[name] = true
-diff --git a/core/nodes_groups.go b/core/nodes_groups.go
+diff --git a/core/profile/nodes_groups.go b/core/profile/nodes_groups.go
 new file mode 100644
-index 00000000..9e29fbc5
+index 0000000..9a26df0
 --- /dev/null
-+++ b/core/nodes_groups.go
++++ b/core/profile/nodes_groups.go
 @@ -0,0 +1,121 @@
-+package main
++package profile
 +
 +import (
 +	"slices"
@@ -218,13 +218,13 @@ index 00000000..9e29fbc5
 +	_, collides := raw.ProxyProvider[groupName]
 +	return !collides
 +}
-diff --git a/core/nodes_groups_test.go b/core/nodes_groups_test.go
+diff --git a/core/profile/nodes_groups_test.go b/core/profile/nodes_groups_test.go
 new file mode 100644
-index 00000000..1c8e34ad
+index 0000000..58a6e47
 --- /dev/null
-+++ b/core/nodes_groups_test.go
++++ b/core/profile/nodes_groups_test.go
 @@ -0,0 +1,233 @@
-+package main
++package profile
 +
 +import (
 +	"reflect"

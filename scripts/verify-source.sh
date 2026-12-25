@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# Patch Series Manifest (rebased onto upstream v1.20.5; applied by apply-upstream-patches.py)
+# Patch Series Manifest (rebased onto upstream v1.20.6; applied by apply-upstream-patches.py)
 # ==============================================================================
 PATCH_SUBJECTS=(
   # 0001-feat-core-persistent-pin.patch
@@ -36,10 +36,11 @@ PATCHED_FILES=(
   'core/Clash.Meta/common/convert/converter.go'
   'core/Clash.Meta/common/convert/socks.go'
   'core/Clash.Meta/common/convert/socks_test.go'
-  'core/nodes.go'
-  'core/proxy_share.go'
-  'core/socks_nodes.go'
-  'core/socks_nodes_test.go'
+  'core/profile/nodes.go'
+  'core/profile/nodes_import.go'
+  'core/profile/proxy_share.go'
+  'core/profile/socks_nodes.go'
+  'core/profile/socks_nodes_test.go'
   # --- Patch 0003: EasyTier / ZeroTier / Tailscale / SOCKS templates & reference (Dart) ---
   'lib/pages/editor.dart'
   'lib/views/profiles/edit_node.dart'
@@ -47,9 +48,9 @@ PATCHED_FILES=(
   'lib/views/profiles/node_templates_data.dart'
   'lib/views/profiles/nodes.dart'
   'test/views/profiles/node_templates_test.dart'
-  # --- Patch 0004: node injection guards (Go; also touches core/nodes.go) ---
-  'core/nodes_groups.go'
-  'core/nodes_groups_test.go'
+  # --- Patch 0004: node injection guards (Go; also touches core/profile/nodes.go) ---
+  'core/profile/nodes_groups.go'
+  'core/profile/nodes_groups_test.go'
   # --- Patch 0005: underlay-only mode, badges & local front chips (Dart; also edit_node/nodes) ---
   'lib/views/profiles/node_group_binding.dart'
   'test/views/profiles/edit_node_groups_test.dart'
@@ -87,15 +88,17 @@ FEATURE_ANCHORS=(
   'core/Clash.Meta/hub/route/groups.go::PersistentPinAware'
   # --- Patch 0002: SOCKS converter & validation anchors ---
   'core/Clash.Meta/common/convert/socks.go::func parseSocksShareLink('
-  'core/socks_nodes.go::func validateNodeMapping('
-  'core/nodes.go::stripURIInputComments(text)'
+  'core/profile/nodes_import.go::isTelegramSocksURL'
+  'core/profile/nodes_import.go::socks5+tls'
+  'core/profile/socks_nodes.go::func validateNodeMapping('
+  'core/profile/nodes.go::stripURIInputComments(text)'
   # --- Patch 0003: protocol template & reference anchors ---
   'lib/views/profiles/node_reference_view.dart::class NodeConfigReferenceView'
   'lib/views/profiles/nodes.dart::EditorPage buildNodeEditorPage('
   # --- Patch 0004: core injection guard anchors ---
-  'core/nodes_groups.go::combineGroupFilter'
-  'core/nodes_groups.go::canInsertExplicitProxy'
-  'core/nodes.go::dialerReachWithProviders('
+  'core/profile/nodes_groups.go::combineGroupFilter'
+  'core/profile/nodes_groups.go::canInsertExplicitProxy'
+  'core/profile/nodes.go::dialerReachWithProviders('
   # --- Patch 0005: underlay mode, scripted-aware binding & cycle-prevention anchors ---
   'lib/views/profiles/node_group_binding.dart::frontBlockedGroupsOf'
   'lib/views/profiles/node_group_binding.dart::localFrontCandidatesOf'
@@ -116,6 +119,7 @@ FEATURE_ANCHORS=(
   "lib/views/profiles/node_templates_data.dart::key: 'disable-relay-data'"
   "lib/views/profiles/node_templates_data.dart::key: 'disable-relay-kcp'"
   "lib/views/profiles/node_templates_data.dart::key: 'relay-network-whitelist'"
+  "lib/views/profiles/node_templates_data.dart::id: 'et-client-no-relay'"
 )
 # ==============================================================================
 
