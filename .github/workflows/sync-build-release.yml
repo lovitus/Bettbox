@@ -332,17 +332,17 @@ jobs:
             compatible: true
             standard: true
           - platform: macos
-            os: macos-15-intel
+            os: macos-26
             arch: arm64
           - platform: macos
-            os: macos-15-intel
+            os: macos-26
             arch: amd64
           - platform: macos
-            os: macos-15-intel
+            os: macos-26
             arch: arm64
             standard: true
           - platform: macos
-            os: macos-15-intel
+            os: macos-26
             arch: amd64
             standard: true
           - platform: linux
@@ -835,7 +835,7 @@ jobs:
     permissions:
       contents: read
     if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 45
     outputs:
       signing_mode: ${{ steps.sign.outputs.signing_mode }}
