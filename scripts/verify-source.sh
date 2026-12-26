@@ -19,6 +19,8 @@ PATCH_SUBJECTS=(
   "feat(easytier): wait for route readiness and surface connect status"
   # 0007-feat-easytier-relay-control.patch
   "feat(easytier): expose native disable-relay-data, disable-relay-kcp, and relay-network-whitelist flags"
+  # 0008-feat-nodes-manual-input-protocol-catalog.patch
+  "feat(nodes): add 22-protocol YAML template catalog and live protocol switcher for manual input"
 )
 BUILDER_LINK_SUBJECT='chore(builder): point updates and releases to lovitus/Bettbox'
 
@@ -63,6 +65,10 @@ PATCHED_FILES=(
   'core/Clash.Meta/adapter/outbound/easytier_stub.go'
   'core/Clash.Meta/component/easytier/toml.go'
   'core/Clash.Meta/component/easytier/toml_relay_test.go'
+  # --- Patch 0008: 22-protocol manual-input catalog & live protocol switcher (also editor, node_reference_view, node_templates_*, nodes) ---
+  'core/profile/node_templates_catalog_test.go'
+  'lib/views/profiles/node_templates_catalog_extra.dart'
+  'lib/views/profiles/node_templates_catalog_mainstream.dart'
   # --- Builder repository link rewrite ---
   'lib/common/constant.dart'
   'lib/views/about.dart'
@@ -120,6 +126,14 @@ FEATURE_ANCHORS=(
   "lib/views/profiles/node_templates_data.dart::key: 'disable-relay-kcp'"
   "lib/views/profiles/node_templates_data.dart::key: 'relay-network-whitelist'"
   "lib/views/profiles/node_templates_data.dart::id: 'et-client-no-relay'"
+  # --- Patch 0008: 22-protocol manual-input catalog & live protocol switcher anchors ---
+  'lib/views/profiles/node_templates_data.dart::final List<NodeProtocolSpec> allNodeProtocolSpecs ='
+  'lib/views/profiles/node_templates_data.dart::NodeProtocolSpec? detectYamlNodeProtocolSpec('
+  "lib/views/profiles/node_templates_catalog_mainstream.dart::kind: 'vless'"
+  "lib/views/profiles/node_templates_catalog_extra.dart::kind: 'wireguard'"
+  'lib/views/profiles/node_reference_view.dart::final List<NodeProtocolSpec>? availableSpecs;'
+  'lib/views/profiles/nodes.dart::bool enableProtocolSelector = false,'
+  'core/profile/node_templates_catalog_test.go::func TestAll22DartNodeProtocolTemplatesParseCleanly('
 )
 # ==============================================================================
 
@@ -153,7 +167,7 @@ if grep -Fq cap_sys_ptrace "${LINUX_CAP_FILES[@]}"; then
   exit 1
 fi
 # The retired lovitus/easytier stealth wrapper must not come back through the templates.
-if grep -Fq 'stealth-' lib/views/profiles/node_templates_data.dart; then
+if grep -Fq 'stealth-' lib/views/profiles/node_templates_*.dart; then
   echo 'retired EasyTier stealth fields found in node templates' >&2
   exit 1
 fi

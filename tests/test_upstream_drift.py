@@ -270,10 +270,11 @@ class CleanTreeAndReleaseGateTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(json_path.read_text(encoding="utf-8"))
         self.assertFalse(data["actionable"])
-        self.assertEqual([p["status"] for p in data["patches"]], [DRIFT.STATUS_OK] * 7)
+        self.assertEqual([p["status"] for p in data["patches"]], [DRIFT.STATUS_OK] * 8)
         md = md_path.read_text(encoding="utf-8")
         self.assertIn("CLEAN", md)
         self.assertIn("| `0007` | `easytier-relay-control` | `OK` |", md)
+        self.assertIn("| `0008` | `manual-input-protocol-catalog` | `OK` |", md)
 
 
 class SyntheticOverlapTests(unittest.TestCase):
@@ -412,6 +413,18 @@ class SyntheticOverlapTests(unittest.TestCase):
                 report = self._run_with_mutation(rel, content)
                 self.assertEqual(status_map(report)["0007"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
 
+    def test_0008_manual_input_protocol_catalog_overlap(self):
+        cases = [
+            ("lib/views/profiles/node_templates_catalog_mainstream.dart", "final vlessProtocolSpec = null;\n"),
+            ("lib/views/profiles/node_templates_catalog_extra.dart", "final wireguardProtocolSpec = null;\n"),
+            ("lib/views/profiles/nodes.dart", CLEAN_V1206_FILES["lib/views/profiles/nodes.dart"] + "\n// allNodeProtocolSpecs\n"),
+        ]
+        for rel, content in cases:
+            with self.subTest(rel=rel):
+                report = self._run_with_mutation(rel, content)
+                self.assertEqual(status_map(report)["0008"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
+                self.assertTrue(report.actionable)
+
     def test_release_gate_cli_exits_nonzero_on_adoption(self):
         tree = write_tree(
             self.tmp / "adopted",
@@ -438,7 +451,7 @@ class MihomoUpstreamTests(unittest.TestCase):
         self.assertFalse(report.actionable)
         self.assertEqual(report.mihomo.adopted_patches, [])
         self.assertEqual(report.mihomo.notices, [])
-        self.assertEqual([p.status for p in report.patches], [DRIFT.STATUS_OK] * 7)
+        self.assertEqual([p.status for p in report.patches], [DRIFT.STATUS_OK] * 8)
 
     def test_mihomo_pr_2627_merged_via_api_marks_0001_adopted(self):
         mihomo = write_tree(self.tmp / "mihomo_pr", CLEAN_MIHOMO_FILES)
@@ -497,7 +510,7 @@ class SyntheticDryRunConflictTests(unittest.TestCase):
         return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True, encoding="utf-8")
 
     def test_dry_run_detects_git_am_conflict_and_fails_with_flag(self):
-        # Build a synthetic git repo and 7 minimal format-patch files where 0002 conflicts.
+        # Build a synthetic git repo and 8 minimal format-patch files where 0002 conflicts.
         base = write_tree(self.tmp / "base", CLEAN_V1206_FILES)
         self._git(base, "init", "-q")
         self._git(base, "config", "core.autocrlf", "false")

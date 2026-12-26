@@ -108,7 +108,7 @@ jobs:
           git config user.email 'actions@users.noreply.github.com'
 
           # Keep the reviewed base blobs available for git am --3way on shallow clones:
-          # v1.20.3 for 0001 (kept byte-identical) and v1.20.6 for the rebased 0002-0007.
+          # v1.20.3 for 0001 (kept byte-identical) and v1.20.6 for the rebased 0002-0008.
           missing_bases=()
           for base_sha in \
             a8c275d9f02244dba7d959c759a7333030e857fa \
@@ -123,7 +123,7 @@ jobs:
 
           shopt -s nullglob
           patches=(../patches/*.patch)
-          [[ "${#patches[@]}" -eq 7 ]] || { echo "Expected 7 patch files, found ${#patches[@]}" >&2; exit 1; }
+          [[ "${#patches[@]}" -eq 8 ]] || { echo "Expected 8 patch files, found ${#patches[@]}" >&2; exit 1; }
           if [[ "${SKIP_OVERLAP_GATE:-false}" != true ]]; then
             # Fail closed if upstream natively adopted any patch's feature or broke reviewed anchors.
             (cd .. && python3 scripts/check_upstream_drift.py --mode release-gate --pristine-dir source --bettbox-ref "$UPSTREAM_TAG")
@@ -988,7 +988,8 @@ jobs:
                   "Node injection guards for provider dialer cycles, filtered groups, and provider name collisions",
                   "Underlay-only node mode, group type badges, and local front proxy chips with cycle prevention",
                   "EasyTier OSPF/DHCP route readiness wait and connect_error overlay status reporting",
-                  "EasyTier native relay-control flags (disable-relay-data, disable-relay-kcp, relay-network-whitelist)"
+                  "EasyTier native relay-control flags (disable-relay-data, disable-relay-kcp, relay-network-whitelist)",
+                  "22-protocol YAML template catalog (quick scenario presets + full self-contained references) and live protocol switcher for manual input and node editing"
                 ]
               },
               signing: {
@@ -1027,7 +1028,7 @@ jobs:
               )
 
           notes = textwrap.dedent(f"""\
-          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies seven reviewed feature patches:
+          This release is built from [appshubcc/Bettbox {tag}](https://github.com/appshubcc/Bettbox/releases/tag/{tag}) and applies eight reviewed feature patches:
 
           1. **Persistent Pin (`mihomo` PR #2627)**: `persistent-pin`, `pin-unhealthy-log-interval`, `persistent-pin-auto-unfix-threshold`, and timeout-node avoidance in `url-test` / `fallback` groups, keeping upstream SmartPick and `keep-fixed` behaviour.
           2. **SOCKS Share Links**: Import `socks5://`, `socks5s://` / `socks5+tls://`, and Telegram SOCKS links, export SOCKS5 links with TLS options, ignore commented lines, and validate SOCKS nodes.
@@ -1036,6 +1037,7 @@ jobs:
           5. **Underlay Mode & Local Fronts**: "Underlay / Front only" binding, group type badges, and one-tap local front proxy chips for unmanaged and scripted profiles, with cycle prevention.
           6. **EasyTier Readiness & Status**: Wait for OSPF peer routes and DHCP IPv4 on cold dials/activations and surface `connect_error` diagnostics while starting.
           7. **EasyTier Relay Controls**: Expose native `disable-relay-data`, `disable-relay-kcp`, and `relay-network-whitelist` flags in EasyTier outbounds and the node editor field reference.
+          8. **22-Protocol Manual Input Catalog**: Full YAML highlighting, live `type:` protocol switching, quick scenario presets, exhaustive self-contained reference templates, and field insertion across 22 outbound protocols in `Manual input` and `Edit node`.
 
           The application's GitHub link, update check, and automatic asset download all point to `lovitus/Bettbox`.
 

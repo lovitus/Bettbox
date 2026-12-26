@@ -6,7 +6,7 @@ Two operating modes:
 * ``release-gate``: 100% local, zero-network, deterministic fail-closed check run inside
   ``sync-build-release.yml`` on the pristine upstream tag checkout right BEFORE
   ``scripts/apply-upstream-patches.py``. Fails non-zero if upstream appears to have
-  natively adopted any of patches 0001-0007 or broken reviewed adaptation anchors.
+  natively adopted any of patches 0001-0008 or broken reviewed adaptation anchors.
 * ``full``: Weekly / on-demand drift audit against ``appshubcc/Bettbox@main`` and
   ``MetaCubeX/mihomo@Meta``. Runs semantic overlap detection, a dry-run patch apply +
   ``patch-app-links.sh`` + ``verify-source.sh`` gate in an isolated temporary copy,
@@ -54,6 +54,7 @@ PATCH_SPECS: tuple[tuple[str, str, str], ...] = (
     ("0005", "underlay-and-local-fronts", "0005-feat-nodes-underlay-and-local-fronts.patch"),
     ("0006", "easytier-readiness-and-status", "0006-feat-easytier-readiness-and-status.patch"),
     ("0007", "easytier-relay-control", "0007-feat-easytier-relay-control.patch"),
+    ("0008", "manual-input-protocol-catalog", "0008-feat-nodes-manual-input-protocol-catalog.patch"),
 )
 
 MIHOMO_PR_2627_API = "https://api.github.com/repos/MetaCubeX/mihomo/pulls/2627"
@@ -687,6 +688,39 @@ def _check_0007_easytier_relay_control(root: Path, res: PatchCheckResult) -> Non
             )
 
 
+def _check_0008_manual_input_protocol_catalog(root: Path, res: PatchCheckResult) -> None:
+    for created_rel in (
+        "lib/views/profiles/node_templates_catalog_mainstream.dart",
+        "lib/views/profiles/node_templates_catalog_extra.dart",
+        "core/profile/node_templates_catalog_test.go",
+    ):
+        if (root / created_rel).is_file():
+            res.mark_overlap(f"Pristine upstream already provides `{created_rel}`", created_rel)
+
+    profiles_dir = root / "lib/views/profiles"
+    catalog_symbols = (
+        "allNodeProtocolSpecs",
+        "availableNodeProtocolSpecs",
+        "detectYamlNodeProtocolSpec",
+        "NodeProtocolGroup",
+        "enableProtocolSelector",
+        "vlessProtocolSpec",
+        "wireguardProtocolSpec",
+    )
+    if profiles_dir.is_dir():
+        for path in sorted(profiles_dir.glob("*.dart")):
+            text = read_text_lf(path)
+            if text is None:
+                continue
+            rel = path.relative_to(root).as_posix()
+            found = [sym for sym in catalog_symbols if sym in text]
+            if found:
+                res.mark_overlap(
+                    f"Pristine `{rel}` already contains manual-input protocol catalog symbol(s): {', '.join(found)}",
+                    rel,
+                )
+
+
 def check_pristine_semantic_overlap(pristine_dir: Path) -> list[PatchCheckResult]:
     """Run deterministic, zero-network semantic overlap & anchor checks on a pristine upstream tree."""
     results = _make_initial_results()
@@ -697,6 +731,7 @@ def check_pristine_semantic_overlap(pristine_dir: Path) -> list[PatchCheckResult
     _check_0005_underlay_and_local_fronts(pristine_dir, results["0005"])
     _check_0006_easytier_readiness_and_status(pristine_dir, results["0006"])
     _check_0007_easytier_relay_control(pristine_dir, results["0007"])
+    _check_0008_manual_input_protocol_catalog(pristine_dir, results["0008"])
     return [results[pid] for pid, _, _ in PATCH_SPECS]
 
 
@@ -772,7 +807,7 @@ def run_dry_run_apply_gate(
     results: list[PatchCheckResult],
     patches_dir: Path = PATCHES_DIR,
 ) -> BuilderGateResult:
-    """Dry-run apply all 7 patches + patch-app-links.sh + verify-source.sh in an isolated temp copy."""
+    """Dry-run apply all 8 patches + patch-app-links.sh + verify-source.sh in an isolated temp copy."""
     gate = BuilderGateResult(ran=True)
     by_id = {r.patch_id: r for r in results}
     patches = sorted(patches_dir.resolve().glob("*.patch"))
@@ -820,7 +855,7 @@ def run_dry_run_apply_gate(
                 by_id["0001"].add_file(f)
             _reset_worktree(work_dir)
 
-        # 2. Apply 0002..0007 sequentially, recovering after any failure so every patch is checked.
+        # 2. Apply 0002..0008 sequentially, recovering after any failure so every patch is checked.
         for patch_path in patches[1:]:
             pid = patch_path.name[:4]
             proc = _run_cmd(["git", "am", "--3way", str(patch_path)], work_dir)
@@ -836,7 +871,7 @@ def run_dry_run_apply_gate(
                     by_id[pid].add_file(f)
                 _reset_worktree(work_dir)
 
-        # 3. Check patch-app-links.sh (and verify-source.sh when all 7 patches applied cleanly).
+        # 3. Check patch-app-links.sh (and verify-source.sh when all 8 patches applied cleanly).
         if not bash_exe:
             gate.details.append("`bash` not found on PATH; skipped patch-app-links.sh and verify-source.sh")
             return gate
@@ -867,7 +902,7 @@ def run_dry_run_apply_gate(
                 )
                 if verify_proc.returncode == 0:
                     gate.verify_source_ok = True
-                    gate.details.append("All 7 patches, patch-app-links.sh, and verify-source.sh passed cleanly.")
+                    gate.details.append("All 8 patches, patch-app-links.sh, and verify-source.sh passed cleanly.")
                 else:
                     gate.verify_source_ok = False
                     err_lines = [

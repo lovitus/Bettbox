@@ -1,6 +1,6 @@
 # Bettbox Mesh & Persistent-Pin Builder
 
-这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 的最新正式版（当前基线 `v1.20.6`），按顺序应用七个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
+这个仓库自动跟随 [appshubcc/Bettbox](https://github.com/appshubcc/Bettbox) 的最新正式版（当前基线 `v1.20.6`），按顺序应用八个经过审核的功能补丁，构建完整上游 24 项双变体矩阵并发布同版号安装包。
 
 应用内的 GitHub 入口、检查更新接口与安装包自动下载校验均指向：
 
@@ -8,7 +8,7 @@ https://github.com/lovitus/Bettbox
 
 ## 补丁边界
 
-仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的七个模块化 `git format-patch` 补丁（0002 起基于 `v1.20.6` 生成），由 `scripts/apply-upstream-patches.py` 统一应用：
+仓库只保存精简的 builder 脚本、工作流、契约测试与 `patches/` 目录下的八个模块化 `git format-patch` 补丁（0002 起基于 `v1.20.6` 生成），由 `scripts/apply-upstream-patches.py` 统一应用：
 
 1. `0001-feat-core-persistent-pin.patch` — 移植 [MetaCubeX/mihomo PR #2627](https://github.com/MetaCubeX/mihomo/pull/2627) 的完整功能：在仍有存活节点时避免选择超时节点，并为 `url-test` 与 `fallback` 代理组提供 `persistent-pin`、`pin-unhealthy-log-interval` 和 `persistent-pin-auto-unfix-threshold`。补丁字节保持不变，应用脚本仅针对已审核的上游改动做唯一匹配的适配并 `--amend` 回同一提交：`v1.20.5` 的 SmartPick 钩子移到固定节点处理之后（且仅接受存活节点）、`v1.20.4` 起 `fallback` 中重复且无锁读取的 `firstAliveProxy` 块被移除、`keep-fixed` 测速分支内加入 `PersistentPinAware` 保护。
 2. `0002-feat-nodes-socks-share-links.patch`（Go）— 基于上游 `patch_compat.go` 与 `core/profile/` 扩展 `socks5s://` / `socks5+tls://`、Shadowrocket 整段 Base64 与 Telegram SOCKS（`tg://socks`、`https://{t.me,telegram.me,telegram.dog}/socks`）分享链接解析，导出带 TLS 参数的 SOCKS5 链接，导入时忽略 `#` 注释行，并校验 SOCKS 节点的服务器与端口。
@@ -17,6 +17,7 @@ https://github.com/lovitus/Bettbox
 5. `0005-feat-nodes-underlay-and-local-fronts.patch`（Dart）— 非托管与脚本配置下的「仅入网 / 待用前置」模式、`url-test`/`fallback`/`load-balance` 类型角标、始终显示的分组编辑器、本机节点一键前置以及传递性前置环路拦截（保存时同时清洗按配置或全局脚本的绑定）；新增组网节点默认仅入网，本机前置节点生效时不再误报「前置缺失」。上游 `v1.20.4` 已放开注入代理组类型、托管模式已支持库节点前置，这两部分直接沿用上游实现。
 6. `0006-feat-easytier-readiness-and-status.patch` — 在 EasyTier 冷启动拨号与手动激活时等待 OSPF 对端路由及 DHCP 虚拟 IPv4 就绪，并在对端尚未连通前维持 `starting` 状态与节流的 `connect_error` 诊断提示。
 7. `0007-feat-easytier-relay-control.patch` — 暴露 EasyTier 原生 `[flags]` 中继控制选项 `disable-relay-data`、`disable-relay-kcp` 与 `relay-network-whitelist`（显式设为空字符串 `""` 禁止为外部网络中继，省略保持默认），并在节点编辑器中补充字段参考与「纯客户端（禁中继 + 不监听）」场景模板。
+8. `0008-feat-nodes-manual-input-protocol-catalog.patch`（Dart + Go 契约测试）— 为「手动输入」与「编辑节点」扩展覆盖 22 种协议（主流 8 项：`vless`、`vmess`、`ss`、`trojan`、`hysteria2`、`tuic`、`anytls`、`naive`；隧道与基础 5 项：`wireguard`/AmneziaWG、`masque`、`socks5`、`http`、`ssh`；进阶与专用 6 项：`snell`、`mieru`、`ssr`、`hysteria`、`trusttunnel`、`sudoku`；组网 3 项：`easytier`、`zerotier`、`tailscale`）的双层模板库（先展示按传输×安全拆分的「精简实战预设」，再展示全注释自包含且开箱可通过 `ParseProxy` 校验的「详尽自包含模板」与字段一键插入参考），修复「手动输入」缺失的 YAML 语法高亮/行注释/查找替换并支持 `type:` 实时协议识别切换（不增加添加节点首页卡片）。
 
 原 `stealth` 混淆补丁已删除：[lovitus/easytier](https://github.com/lovitus/easytier) v4 在 `tcp://` / `udp://` 上与官方协议兼容，现有 `tcp://…:11010` 对端无需修改；节点中残留的 `stealth-mode` 等字段会被忽略，建议手动删除。
 
@@ -29,7 +30,7 @@ https://github.com/lovitus/Bettbox
 每次构建依次通过以下门禁：
 
 1. **Builder 自检**：运行 `bash -n scripts/*.sh` 与 `python3 -m unittest discover -s tests -v`。
-2. **上游特性重叠放行门禁（`scripts/check_upstream_drift.py --mode release-gate`）**：在应用补丁前对纯净上游源码做 100% 本地确定性扫描；若上游已原生合入 `0001`–`0007` 中任意特性或破坏已审核锚点，立即失败拦截（fail-closed）并触发构建告警，防止无人值守发布静默叠入重复或冲突逻辑（仅在手动 `workflow_dispatch` 时支持 `skip_overlap_gate=true` 应急跳过）。
+2. **上游特性重叠放行门禁（`scripts/check_upstream_drift.py --mode release-gate`）**：在应用补丁前对纯净上游源码做 100% 本地确定性扫描；若上游已原生合入 `0001`–`0008` 中任意特性或破坏已审核锚点，立即失败拦截（fail-closed）并触发构建告警，防止无人值守发布静默叠入重复或冲突逻辑（仅在手动 `workflow_dispatch` 时支持 `skip_overlap_gate=true` 应急跳过）。
 3. **源码补丁与矩阵门禁（`scripts/verify-source.sh`）**：核对精确提交序列、受审文件白名单、`gofmt`、应用内更新链接、功能锚点、Linux 仅网络 capabilities（上游新增的 `cap_sys_ptrace` 由 `patch-app-links.sh` 移除）、`.fvmrc` 版本以及上游 24 项构建矩阵与 Windows 便携包规则。
 4. **纯净源码归档**：在测试编译污染工作区前生成 `source.tgz`，确保构建矩阵与最终发布的 `patched-source.tar.gz` 完全纯净。
 5. **Go 与 Flutter 自动化测试**：
@@ -43,8 +44,8 @@ https://github.com/lovitus/Bettbox
 
 每周一 UTC 定时工作流（`check-upstream-drift.yml`，亦支持 `workflow_dispatch` 手动触发）自动浅克隆 `appshubcc/Bettbox@main` 与稀疏克隆 `MetaCubeX/mihomo@Meta`，运行 `scripts/check_upstream_drift.py --mode full`：
 
-- 扫描 `appshubcc/Bettbox@main` 是否已原生合入 `0001`–`0007` 补丁功能或改动关键锚点；
-- 在临时副本中预演全部 7 个补丁、`patch-app-links.sh` 与 `verify-source.sh`，提前数周捕获即将影响下一正式版的冲突；
+- 扫描 `appshubcc/Bettbox@main` 是否已原生合入 `0001`–`0008` 补丁功能或改动关键锚点；
+- 在临时副本中预演全部 8 个补丁、`patch-app-links.sh` 与 `verify-source.sh`，提前数周捕获即将影响下一正式版的冲突；
 - 检查 `MetaCubeX/mihomo@Meta`（及 PR #2627 状态）是否合入 `persistent-pin` / SOCKS 分享链接或重构了关键函数；
 - 将结构化报告输出至 Job Summary，并通过单一去重 Issue（`[automation] Upstream drift / patch overlap detected`）持续追踪漂移，在问题恢复后自动关闭。
 
