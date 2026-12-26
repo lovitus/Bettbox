@@ -332,17 +332,17 @@ jobs:
             compatible: true
             standard: true
           - platform: macos
-            os: macos-15-intel
+            os: macos-15
             arch: arm64
           - platform: macos
-            os: macos-15-intel
+            os: macos-15
             arch: amd64
           - platform: macos
-            os: macos-15-intel
+            os: macos-15
             arch: arm64
             standard: true
           - platform: macos
-            os: macos-15-intel
+            os: macos-15
             arch: amd64
             standard: true
           - platform: linux
@@ -830,19 +830,13 @@ jobs:
           compression-level: 0
 
   sign-macos:
-    name: Package and sign macOS ${{ matrix.arch }} ${{ matrix.standard == true && 'Standard' || 'slim' }}
+    name: Package and sign macOS DMGs
     needs: [prepare, build]
     permissions:
       contents: read
     if: needs.prepare.outputs.should_build == 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only))
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        arch: [arm64, amd64]
-        standard: [false, true]
-    runs-on: macos-15-intel
-    timeout-minutes: 90
+    runs-on: macos-15
+    timeout-minutes: 45
     outputs:
       signing_mode: ${{ steps.sign.outputs.signing_mode }}
       notarized: ${{ steps.sign.outputs.notarized }}
@@ -851,32 +845,48 @@ jobs:
       - name: Check out trusted signing script
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Download raw macOS application
+      - name: Download raw macOS applications
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
+          pattern: ${{ needs.prepare.outputs.tag }}-raw-Bettbox-macos-*
           path: raw-macos
+          merge-multiple: false
 
-      - name: Sign application, rebuild DMG, and notarize if Apple secrets are configured
+      - name: Sign applications, rebuild DMGs, and notarize if Apple secrets are configured
         id: sign
-        timeout-minutes: 15
+        timeout-minutes: 35
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.package_tag }}
-          DMG_SUFFIX: macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}.dmg
+          RAW_TAG: ${{ needs.prepare.outputs.tag }}
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-        run: scripts/sign-notarize-macos.sh raw-macos signed-macos "Bettbox-${RELEASE_TAG#v}-$DMG_SUFFIX"
+        run: |
+          set -euo pipefail
+          mkdir -p signed-macos
+          last_out=""
+          for target in arm64 arm64-standard amd64 amd64-standard; do
+            payload_dir="raw-macos/${RAW_TAG}-raw-Bettbox-macos-${target}"
+            [[ -d "$payload_dir" ]] || { echo "Missing raw macOS payload directory: $payload_dir" >&2; exit 1; }
+            step_out="$RUNNER_TEMP/macos-sign-${target}.out"
+            rm -f "$step_out"
+            GITHUB_OUTPUT="$step_out" scripts/sign-notarize-macos.sh \
+              "$payload_dir" \
+              signed-macos \
+              "Bettbox-${RELEASE_TAG#v}-macos-${target}.dmg"
+            last_out="$step_out"
+          done
+          cat "$last_out" >> "$GITHUB_OUTPUT"
 
-      - name: Upload macOS DMG
+      - name: Upload macOS DMGs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: ${{ needs.prepare.outputs.tag }}-Bettbox-macos-${{ matrix.arch }}${{ matrix.standard == true && '-standard' || '' }}
-          path: signed-macos
+          name: ${{ needs.prepare.outputs.tag }}-Bettbox-macos-signed
+          path: signed-macos/*.dmg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
