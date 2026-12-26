@@ -1,0 +1,3242 @@
+From af924e0277f5c8ba957ae43c06a0330f3fa01afc Mon Sep 17 00:00:00 2001
+From: lovitus <14361541+lovitus@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:46:25 +0800
+Subject: [PATCH 9/9] feat(easytier): support lovitus quic-hy2 and tls-stealth
+ peer transports with auto priority
+
+Add decoupled process-local virtual sentinel dialing in component/easytier for lovitus/easytier v4 quic-hy2 (TLS 1.3 HTTP/3 + RFC 8446 EKM mutual HMAC + optional Salamander v2 UDP obfuscation + BBRv2/Brutal + unidirectional L4Mux/Hybrid shards + RFC 9221 QUIC Datagrams with KeepAlivePeriod=0) and tls-stealth (TLS 1.3 h2/http1.1 + EKM mutual HMAC zero-copy stream passthrough), controlled by transport-priority (defaulting to auto / stealth-fallback: quic-hy2 :port+4 -> 400ms Happy-Eyeballs tls-stealth :port+4 -> compatible vanilla tcp :port fallback), and expose lovitus-marked presets and -p URI field references in the EasyTier node editor.
+---
+ core/Clash.Meta/adapter/outbound/easytier.go  |   10 +-
+ .../adapter/outbound/easytier_stealth_test.go |   73 +
+ .../adapter/outbound/easytier_stub.go         |    2 +
+ .../Clash.Meta/component/easytier/platform.go |   16 +-
+ core/Clash.Meta/component/easytier/stealth.go | 1680 +++++++++++++++++
+ .../component/easytier/stealth_test.go        |  811 ++++++++
+ core/Clash.Meta/component/easytier/toml.go    |   60 +-
+ lib/pages/editor.dart                         |   27 +-
+ lib/views/profiles/node_reference_view.dart   |    4 +-
+ lib/views/profiles/node_templates_data.dart   |  118 +-
+ test/views/profiles/node_templates_test.dart  |  124 +-
+ 11 files changed, 2907 insertions(+), 18 deletions(-)
+ create mode 100644 core/Clash.Meta/adapter/outbound/easytier_stealth_test.go
+ create mode 100644 core/Clash.Meta/component/easytier/stealth.go
+ create mode 100644 core/Clash.Meta/component/easytier/stealth_test.go
+
+diff --git a/core/Clash.Meta/adapter/outbound/easytier.go b/core/Clash.Meta/adapter/outbound/easytier.go
+index 32afab7..2a50791 100644
+--- a/core/Clash.Meta/adapter/outbound/easytier.go
++++ b/core/Clash.Meta/adapter/outbound/easytier.go
+@@ -45,6 +45,7 @@ type EasyTier struct {
+ 	*Base
+ 	option          EasyTierOption
+ 	configTOML      string
++	stealth         *easytier.StealthRegistry
+ 	stateDir        string
+ 	instanceID      string
+ 	zone            string
+@@ -107,6 +108,8 @@ type EasyTierOption struct {
+ 	DisableRelayData      *bool   `proxy:"disable-relay-data,omitempty"`
+ 	DisableRelayKCP       *bool   `proxy:"disable-relay-kcp,omitempty"`
+ 	RelayNetworkWhitelist *string `proxy:"relay-network-whitelist,omitempty"`
++
++	TransportPriority string `proxy:"transport-priority,omitempty"`
+ }
+ 
+ func (o EasyTierOption) structuredConfig() easytier.Config {
+@@ -147,11 +150,13 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
+ 		DisableRelayData:      o.DisableRelayData,
+ 		DisableRelayKCP:       o.DisableRelayKCP,
+ 		RelayNetworkWhitelist: o.RelayNetworkWhitelist,
++
++		TransportPriority: o.TransportPriority,
+ 	}
+ }
+ 
+ func NewEasyTier(option EasyTierOption) (*EasyTier, error) {
+-	configTOML, err := option.structuredConfig().RenderTOML()
++	configTOML, stealthReg, err := option.structuredConfig().RenderTOMLWithStealth()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -184,6 +189,7 @@ func NewEasyTier(option EasyTierOption) (*EasyTier, error) {
+ 		}),
+ 		option:     option,
+ 		configTOML: configTOML,
++		stealth:    stealthReg,
+ 		stateDir:   stateDir,
+ 		zone:       easytier.NormalizeZone(option.TLDDNSZone),
+ 		ctx:        ctx,
+@@ -329,7 +335,7 @@ func (e *EasyTier) init() error {
+ 		instanceName = e.option.Name
+ 	}
+ 	host, err := corehost.New(e.ctx, corehost.Options{
+-		Platform: easytier.Services(e.dialer),
++		Platform: easytier.ServicesWithStealth(e.dialer, e.stealth),
+ 	})
+ 	if err != nil {
+ 		return err
+diff --git a/core/Clash.Meta/adapter/outbound/easytier_stealth_test.go b/core/Clash.Meta/adapter/outbound/easytier_stealth_test.go
+new file mode 100644
+index 0000000..3dcd2ec
+--- /dev/null
++++ b/core/Clash.Meta/adapter/outbound/easytier_stealth_test.go
+@@ -0,0 +1,73 @@
++//go:build !no_easytier
++
++package outbound
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/easytier"
++
++	corehost "github.com/easytier/easytier/easytier-go"
++)
++
++func TestEasyTierStealthTransportYAMLAndWASMBoot(t *testing.T) {
++	et := decodeEasyTierYAML(t, `
++name: et-stealth-fork
++type: easytier
++network-name: lovitus-mesh
++network-secret: strong-secret
++ipv4: "10.144.0.88/24"
++dhcp: false
++no-listener: true
++transport-priority: stealth-first
++peers:
++  - "quic-hy2://198.51.100.10:11014?stealth=salamander&profile=hybrid-stream&rx_mbps=200&peer-public-key=D6poTtKIZ7l%2FSmot7l34zpdOdrcBjj8iocTPJnhXDyA%3D"
++  - "tls-stealth://198.51.100.10:11014?sni=edge.example.com&alpn=h2"
++`)
++	if et.option.TransportPriority != "stealth-first" {
++		t.Fatalf("unexpected TransportPriority: %q", et.option.TransportPriority)
++	}
++	if et.stealth.Empty() {
++		t.Fatal("expected non-empty StealthRegistry on EasyTier outbound")
++	}
++	if strings.Contains(et.configTOML, "quic-hy2://") || strings.Contains(et.configTOML, "tls-stealth://") {
++		t.Fatalf("stealth schemes must be rewritten to virtual sentinels for WASM TOML:\n%s", et.configTOML)
++	}
++	if strings.Contains(et.configTOML, "transport_priority") {
++		t.Fatalf("fork-only transport_priority must remain in Go StealthRegistry, not WASM TOML:\n%s", et.configTOML)
++	}
++	for _, want := range []string{
++		`uri = "tcp://198.18.254.1:1"`,
++		`uri = "tcp://198.18.254.1:2"`,
++		`peer_public_key = "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA="`,
++		"[secure_mode]",
++	} {
++		if !strings.Contains(et.configTOML, want) {
++			t.Fatalf("missing %q in rendered configTOML:\n%s", want, et.configTOML)
++		}
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++
++	host, err := corehost.New(ctx, corehost.Options{
++		Platform: easytier.ServicesWithStealth(et.dialer, et.stealth),
++	})
++	if err != nil {
++		t.Fatalf("corehost.New: %v", err)
++	}
++	defer func() {
++		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer closeCancel()
++		_ = host.Close(closeCtx)
++	}()
++
++	inst, err := host.CreateInstanceTOML(ctx, "et-stealth-fork", "", et.configTOML)
++	if err != nil {
++		t.Fatalf("host.CreateInstanceTOML rejected stealth-rewritten TOML: %v\nTOML:\n%s", err, et.configTOML)
++	}
++	_ = inst.Close(ctx)
++}
+diff --git a/core/Clash.Meta/adapter/outbound/easytier_stub.go b/core/Clash.Meta/adapter/outbound/easytier_stub.go
+index ef40ce1..4986cc4 100644
+--- a/core/Clash.Meta/adapter/outbound/easytier_stub.go
++++ b/core/Clash.Meta/adapter/outbound/easytier_stub.go
+@@ -45,6 +45,8 @@ type EasyTierOption struct {
+ 	DisableRelayData      *bool   `proxy:"disable-relay-data,omitempty"`
+ 	DisableRelayKCP       *bool   `proxy:"disable-relay-kcp,omitempty"`
+ 	RelayNetworkWhitelist *string `proxy:"relay-network-whitelist,omitempty"`
++
++	TransportPriority string `proxy:"transport-priority,omitempty"`
+ }
+ 
+ func NewEasyTier(EasyTierOption) (*EasyTier, error) {
+diff --git a/core/Clash.Meta/component/easytier/platform.go b/core/Clash.Meta/component/easytier/platform.go
+index ddf4b3f..d30bf51 100644
+--- a/core/Clash.Meta/component/easytier/platform.go
++++ b/core/Clash.Meta/component/easytier/platform.go
+@@ -17,8 +17,14 @@ import (
+ 
+ // Services wraps a mihomo dialer as EasyTier platform capabilities.
+ func Services(d C.Dialer) platform.Services {
++	return ServicesWithStealth(d, nil)
++}
++
++// ServicesWithStealth wraps a mihomo dialer and an optional lovitus/easytier
++// stealth peer registry as EasyTier platform capabilities.
++func ServicesWithStealth(d C.Dialer, stealth *StealthRegistry) platform.Services {
+ 	return platform.Services{
+-		Sockets:     SocketFactory{Dialer: d},
++		Sockets:     SocketFactory{Dialer: d, Stealth: stealth},
+ 		DNS:         DNSResolver{},
+ 		Environment: ConnectorEnvironment{Dialer: d},
+ 	}
+@@ -31,7 +37,8 @@ func Services(d C.Dialer) platform.Services {
+ // the mihomo dialer. Internal TCP reservations bind locally even when
+ // dialer-proxy is set. FakeTCP is not supported.
+ type SocketFactory struct {
+-	Dialer C.Dialer
++	Dialer  C.Dialer
++	Stealth *StealthRegistry
+ }
+ 
+ func (s SocketFactory) ConnectTCP(ctx context.Context, options platform.TCPConnectOptions) (net.Conn, error) {
+@@ -41,6 +48,11 @@ func (s SocketFactory) ConnectTCP(ctx context.Context, options platform.TCPConne
+ 	if options.RemoteAddr == nil {
+ 		return nil, fmt.Errorf("easytier: TCP connect is missing a remote address")
+ 	}
++	if !s.Stealth.Empty() {
++		if addrPort := options.RemoteAddr.AddrPort(); s.Stealth.Has(addrPort) {
++			return s.Stealth.DialContext(ctx, addrPort, s.Dialer, options.Bind)
++		}
++	}
+ 	network := tcpNetwork(options.Bind)
+ 	return s.Dialer.DialContext(ctx, network, options.RemoteAddr.String())
+ }
+diff --git a/core/Clash.Meta/component/easytier/stealth.go b/core/Clash.Meta/component/easytier/stealth.go
+new file mode 100644
+index 0000000..c3642d7
+--- /dev/null
++++ b/core/Clash.Meta/component/easytier/stealth.go
+@@ -0,0 +1,1680 @@
++package easytier
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"net/url"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	tuicCommon "github.com/metacubex/mihomo/transport/tuic/common"
++	congestionv2 "github.com/metacubex/mihomo/transport/tuic/congestion_v2"
++
++	"github.com/easytier/easytier/easytier-go/platform"
++	"github.com/metacubex/quic-go"
++	mtls "github.com/metacubex/tls"
++	"golang.org/x/crypto/blake2b"
++)
++
++const (
++	SchemeQUICHy2    = "quic-hy2"
++	SchemeTLSStealth = "tls-stealth"
++
++	stealthPortOffset      = 4
++	stealthDefaultPort     = 11010 + stealthPortOffset
++	vanillaDefaultPort     = 11010
++	stealthConnectTimeout  = 10 * time.Second
++	tlsStealthAuthTimeout  = 8 * time.Second
++	quicHy2AuthTimeout     = 5 * time.Second
++	quicHy2MaxIdleTimeout  = 30 * time.Second
++	stealthHappyEyeballs   = 400 * time.Millisecond
++	vanillaFallbackDelay   = 1200 * time.Millisecond
++	maxEasyTierFrameSize   = 65536
++	peerManagerHeaderSize  = 16
++	tcpTunnelHeaderSize    = 4
++	bytesPerMegabit        = 125_000
++	salamanderSaltLen      = 8
++	maxAuthPaddingLen      = 128
++	tlsStealthHeaderLen    = 4 + 16 + 32 + 2 // "ETS\x01" + nonce + mac + pad_len
++	quicHy2AuthBodyLen     = 16 + 32 + 8     // nonce + mac + rx_bps
++	quicHy2AuthFixedLen    = 4 + quicHy2AuthBodyLen
++	h3StreamTypeControl    = 0x00
++	h3GreaseFrameType      = 0x21
++	etL4MuxStreamMagic     = 0x4d
++	etDataStreamMagic      = 0x54
++	etPacketTypeData       = 1
++	etPacketTypePing       = 4
++	etPacketTypePong       = 5
++	tlsStealthEKMLabel     = "easytier-tls-stealth-v1"
++	quicHy2EKMLabel        = "easytier-quic-hy2-v1"
++	quicHy2RxQueueCapacity = 64
++)
++
++var (
++	tlsStealthAuthMagic  = [4]byte{'E', 'T', 'S', 0x01}
++	quicHy2PrefaceHeader = [4]byte{0x01, 0x3a, 0x00, 0x00}
++	h3ControlSettings    = [8]byte{h3StreamTypeControl, 0x04, 0x05, 0x01, 0x00, 0x06, 0x50, 0x00}
++
++	validTransportSchemes = []string{
++		SchemeQUICHy2,
++		SchemeTLSStealth,
++		"quic",
++		"wss",
++		"ws",
++		"tcp",
++		"udp",
++		"wg",
++		"faketcp",
++	}
++
++	stealthFallbackRanks = []string{
++		SchemeQUICHy2,
++		SchemeTLSStealth,
++		"tcp",
++		"udp",
++		"quic",
++		"wss",
++		"ws",
++		"wg",
++		"faketcp",
++	}
++
++	speedFirstRanks = []string{
++		SchemeQUICHy2,
++		SchemeTLSStealth,
++		"udp",
++		"tcp",
++		"quic",
++		"wg",
++		"wss",
++		"ws",
++		"faketcp",
++	}
++
++	compatibilityFirstRanks = []string{
++		"tcp",
++		"udp",
++		"quic",
++		"wss",
++		"ws",
++		"wg",
++		"faketcp",
++		SchemeQUICHy2,
++		SchemeTLSStealth,
++	}
++)
++
++// TransportPosture mirrors lovitus/easytier flags.transport_priority posture.
++type TransportPosture uint8
++
++const (
++	PostureStealthFallback TransportPosture = iota
++	PostureStealthFirst
++	PostureCompatibility
++)
++
++// TransportPriority controls outbound peer scheme preference and fallback.
++type TransportPriority struct {
++	Posture      TransportPosture
++	OrderedRanks []string
++	RestrictList bool
++}
++
++// ParseTransportPriority parses a lovitus/easytier transport-priority preset or CSV list.
++func ParseTransportPriority(raw string) (TransportPriority, error) {
++	trimmed := strings.TrimSpace(raw)
++	if trimmed == "" {
++		return defaultTransportPriority(), nil
++	}
++	switch strings.ToLower(trimmed) {
++	case "auto", "stealth-fallback", "fallback":
++		return defaultTransportPriority(), nil
++	case "stealth-first", "stealth", "stealth-only":
++		return TransportPriority{
++			Posture:      PostureStealthFirst,
++			OrderedRanks: []string{SchemeQUICHy2, SchemeTLSStealth},
++			RestrictList: true,
++		}, nil
++	case "speed-first", "speed":
++		return TransportPriority{
++			Posture:      PostureStealthFirst,
++			OrderedRanks: append([]string(nil), speedFirstRanks...),
++		}, nil
++	case "compatibility-first", "compatibility", "compat", "legacy":
++		return TransportPriority{
++			Posture:      PostureCompatibility,
++			OrderedRanks: append([]string(nil), compatibilityFirstRanks...),
++		}, nil
++	}
++
++	if strings.ContainsAny(trimmed, ":;") {
++		return TransportPriority{}, fmt.Errorf("easytier: transport-priority %q uses deprecated scoped syntax; use presets (auto, stealth-first, speed-first, compatibility-first) or a comma-separated scheme list", raw)
++	}
++
++	parts := strings.Split(trimmed, ",")
++	ranks := make([]string, 0, len(parts))
++	seen := make(map[string]bool, len(parts))
++	for _, part := range parts {
++		norm, ok := normalizeTransportScheme(part)
++		if !ok {
++			return TransportPriority{}, fmt.Errorf("easytier: invalid transport-priority scheme %q", strings.TrimSpace(part))
++		}
++		if !seen[norm] {
++			seen[norm] = true
++			ranks = append(ranks, norm)
++		}
++	}
++	if len(ranks) == 0 {
++		return TransportPriority{}, fmt.Errorf("easytier: transport-priority list cannot be empty")
++	}
++
++	leadingStealth := 0
++	for leadingStealth < len(ranks) && isStealthScheme(ranks[leadingStealth]) {
++		leadingStealth++
++	}
++	posture := PostureCompatibility
++	switch {
++	case leadingStealth == len(ranks):
++		posture = PostureStealthFirst
++	case leadingStealth >= 1:
++		posture = PostureStealthFallback
++	}
++	return TransportPriority{
++		Posture:      posture,
++		OrderedRanks: ranks,
++		RestrictList: true,
++	}, nil
++}
++
++func defaultTransportPriority() TransportPriority {
++	return TransportPriority{
++		Posture:      PostureStealthFallback,
++		OrderedRanks: append([]string(nil), stealthFallbackRanks...),
++	}
++}
++
++func normalizeTransportScheme(raw string) (string, bool) {
++	s := strings.ToLower(strings.TrimSpace(raw))
++	switch s {
++	case "quic-hy2", "hy2":
++		return SchemeQUICHy2, true
++	case "tls-stealth", "stealth-tls":
++		return SchemeTLSStealth, true
++	}
++	for _, known := range validTransportSchemes {
++		if s == known {
++			return known, true
++		}
++	}
++	return "", false
++}
++
++func isStealthScheme(scheme string) bool {
++	return scheme == SchemeQUICHy2 || scheme == SchemeTLSStealth
++}
++
++func (p TransportPriority) allowsScheme(scheme string) bool {
++	if !p.RestrictList {
++		return true
++	}
++	for _, s := range p.OrderedRanks {
++		if s == scheme {
++			return true
++		}
++	}
++	return false
++}
++
++// StealthCandidate describes one concrete dial attempt for a peer slot.
++type StealthCandidate struct {
++	Scheme      string
++	Host        string
++	Port        uint16
++	SNI         string
++	StealthMode string   // "h3" (default) or "salamander" (quic-hy2)
++	Profile     string   // "auto", "jitter-bbr", "hybrid-stream", "jitter-cubic", "jitter-brutal", ...
++	RxMbps      uint32   // advertised rx cap in Mbps
++	TxMbps      uint32   // optional local Brutal tx target in Mbps
++	ALPNs       []string // tls-stealth ALPN list
++}
++
++// StealthPeerEntry holds the ordered Happy-Eyeballs candidates for one virtual sentinel address.
++type StealthPeerEntry struct {
++	NetworkName   string
++	NetworkSecret string
++	Candidates    []StealthCandidate
++}
++
++// StealthRegistry maps virtual non-routable sentinel TCP addresses rendered into TOML
++// to process-local lovitus/easytier stealth and fallback dial plans.
++type StealthRegistry struct {
++	entries map[netip.AddrPort]*StealthPeerEntry
++}
++
++func newStealthRegistry() *StealthRegistry {
++	return &StealthRegistry{
++		entries: make(map[netip.AddrPort]*StealthPeerEntry),
++	}
++}
++
++func (r *StealthRegistry) Empty() bool {
++	return r == nil || len(r.entries) == 0
++}
++
++func unmapAddrPort(ap netip.AddrPort) netip.AddrPort {
++	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
++}
++
++func (r *StealthRegistry) Has(addr netip.AddrPort) bool {
++	if r == nil {
++		return false
++	}
++	_, ok := r.entries[unmapAddrPort(addr)]
++	return ok
++}
++
++func (r *StealthRegistry) register(entry *StealthPeerEntry) (string, error) {
++	idx := len(r.entries) + 1
++	if idx > 131070 {
++		return "", fmt.Errorf("easytier: too many peers (%d)", idx)
++	}
++	// Allocate from RFC 2544 benchmark space 198.18.254.0/23 so sentinel addresses
++	// never collide with loopback services or routable internet hosts.
++	octet := byte(254)
++	port := uint16(idx)
++	if idx > 65535 {
++		octet = 255
++		port = uint16(idx - 65535)
++	}
++	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, octet, 1}), port)
++	r.entries[addr] = entry
++	return "tcp://" + addr.String(), nil
++}
++
++// DialContext intercepts a virtual sentinel TCP connect from EasyTier WASM and dials
++// the configured stealth / fallback candidates with Happy-Eyeballs staggering.
++func (r *StealthRegistry) DialContext(
++	ctx context.Context,
++	sentinel netip.AddrPort,
++	d C.Dialer,
++	bind platform.TCPBindOptions,
++) (net.Conn, error) {
++	if r == nil {
++		return nil, fmt.Errorf("easytier: uninitialized stealth registry")
++	}
++	entry, ok := r.entries[unmapAddrPort(sentinel)]
++	if !ok {
++		return nil, fmt.Errorf("easytier: unknown stealth sentinel %s", sentinel)
++	}
++	return entry.dialHappyEyeballs(ctx, d, bind)
++}
++
++func planPeerForStealth(
++	peer Peer,
++	priority TransportPriority,
++	networkName string,
++	networkSecret string,
++	reg *StealthRegistry,
++) (Peer, error) {
++	u, err := url.Parse(peer.URI)
++	if err != nil {
++		return Peer{}, fmt.Errorf("invalid uri: %w", err)
++	}
++	rawScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
++	switch rawScheme {
++	case "quic-hy2", "hy2":
++		cand, err := parseExplicitQUICHy2Candidate(u)
++		if err != nil {
++			return Peer{}, err
++		}
++		sentinelURI, err := reg.register(&StealthPeerEntry{
++			NetworkName:   networkName,
++			NetworkSecret: networkSecret,
++			Candidates:    []StealthCandidate{cand},
++		})
++		if err != nil {
++			return Peer{}, err
++		}
++		return Peer{URI: sentinelURI, PeerPublicKey: peer.PeerPublicKey}, nil
++
++	case "tls-stealth", "stealth-tls":
++		cand, err := parseExplicitTLSStealthCandidate(u)
++		if err != nil {
++			return Peer{}, err
++		}
++		sentinelURI, err := reg.register(&StealthPeerEntry{
++			NetworkName:   networkName,
++			NetworkSecret: networkSecret,
++			Candidates:    []StealthCandidate{cand},
++		})
++		if err != nil {
++			return Peer{}, err
++		}
++		return Peer{URI: sentinelURI, PeerPublicKey: peer.PeerPublicKey}, nil
++
++	case "tcp":
++		host, basePort, err := parseHostAndPort(u, vanillaDefaultPort)
++		if err != nil {
++			return Peer{}, err
++		}
++		candidates := buildAutoCandidatesForBasePeer("tcp", host, basePort, priority)
++		if len(candidates) == 0 {
++			return Peer{}, fmt.Errorf("peer scheme %q is disallowed by transport-priority", rawScheme)
++		}
++		if len(candidates) == 1 && candidates[0].Scheme == "tcp" && candidates[0].Port == basePort {
++			return peer, nil
++		}
++		sentinelURI, err := reg.register(&StealthPeerEntry{
++			NetworkName:   networkName,
++			NetworkSecret: networkSecret,
++			Candidates:    candidates,
++		})
++		if err != nil {
++			return Peer{}, err
++		}
++		return Peer{URI: sentinelURI, PeerPublicKey: peer.PeerPublicKey}, nil
++
++	case "udp":
++		// When transport-priority forbids unmasked UDP (e.g. stealth-first), automatically
++		// upgrade udp://host:port to stealth candidates on port+4 so zero unmasked packets leak.
++		if !priority.allowsScheme("udp") {
++			host, basePort, err := parseHostAndPort(u, vanillaDefaultPort)
++			if err != nil {
++				return Peer{}, err
++			}
++			candidates := buildAutoCandidatesForBasePeer("udp", host, basePort, priority)
++			if len(candidates) == 0 {
++				return Peer{}, fmt.Errorf("peer scheme %q is disallowed by transport-priority", rawScheme)
++			}
++			sentinelURI, err := reg.register(&StealthPeerEntry{
++				NetworkName:   networkName,
++				NetworkSecret: networkSecret,
++				Candidates:    candidates,
++			})
++			if err != nil {
++				return Peer{}, err
++			}
++			return Peer{URI: sentinelURI, PeerPublicKey: peer.PeerPublicKey}, nil
++		}
++		return peer, nil
++
++	default:
++		if rawScheme != "" && isKnownNonDiscoveryScheme(rawScheme) && !priority.allowsScheme(rawScheme) {
++			return Peer{}, fmt.Errorf("peer scheme %q is disallowed by transport-priority", rawScheme)
++		}
++		return peer, nil
++	}
++}
++
++func isKnownNonDiscoveryScheme(scheme string) bool {
++	_, ok := normalizeTransportScheme(scheme)
++	return ok
++}
++
++func buildAutoCandidatesForBasePeer(
++	baseScheme string,
++	host string,
++	basePort uint16,
++	priority TransportPriority,
++) []StealthCandidate {
++	stealthPort, hasStealthPort := uint16(0), false
++	if uint32(basePort)+stealthPortOffset <= 65535 {
++		stealthPort = basePort + stealthPortOffset
++		hasStealthPort = true
++	}
++
++	candidates := make([]StealthCandidate, 0, 3)
++	for _, rankScheme := range priority.OrderedRanks {
++		switch rankScheme {
++		case SchemeQUICHy2:
++			if hasStealthPort {
++				candidates = append(candidates, StealthCandidate{
++					Scheme:      SchemeQUICHy2,
++					Host:        host,
++					Port:        stealthPort,
++					StealthMode: "h3",
++					Profile:     "auto",
++				})
++			}
++		case SchemeTLSStealth:
++			if hasStealthPort {
++				candidates = append(candidates, StealthCandidate{
++					Scheme: SchemeTLSStealth,
++					Host:   host,
++					Port:   stealthPort,
++					ALPNs:  []string{"h2", "http/1.1"},
++				})
++			}
++		case "tcp":
++			if baseScheme == "tcp" && priority.allowsScheme("tcp") {
++				candidates = append(candidates, StealthCandidate{
++					Scheme: "tcp",
++					Host:   host,
++					Port:   basePort,
++				})
++			}
++		}
++	}
++	return candidates
++}
++
++func parseHostAndPort(u *url.URL, defaultPort uint16) (string, uint16, error) {
++	host := strings.TrimSpace(u.Hostname())
++	if host == "" {
++		return "", 0, fmt.Errorf("missing host in peer uri %q", u.String())
++	}
++	portStr := strings.TrimSpace(u.Port())
++	if portStr == "" {
++		return host, defaultPort, nil
++	}
++	p, err := strconv.ParseUint(portStr, 10, 16)
++	if err != nil || p == 0 {
++		return "", 0, fmt.Errorf("invalid port %q in peer uri %q", portStr, u.String())
++	}
++	return host, uint16(p), nil
++}
++
++func parseExplicitQUICHy2Candidate(u *url.URL) (StealthCandidate, error) {
++	host, port, err := parseHostAndPort(u, stealthDefaultPort)
++	if err != nil {
++		return StealthCandidate{}, err
++	}
++	cand := StealthCandidate{
++		Scheme:      SchemeQUICHy2,
++		Host:        host,
++		Port:        port,
++		StealthMode: "h3",
++		Profile:     "auto",
++	}
++	if u.RawQuery == "" {
++		return cand, nil
++	}
++	values, err := url.ParseQuery(u.RawQuery)
++	if err != nil {
++		return StealthCandidate{}, fmt.Errorf("invalid quic-hy2 query: %w", err)
++	}
++	for rawKey, vals := range values {
++		if len(vals) == 0 {
++			continue
++		}
++		val := strings.TrimSpace(vals[len(vals)-1])
++		switch strings.ToLower(strings.TrimSpace(rawKey)) {
++		case "sni":
++			cand.SNI = val
++		case "stealth", "stealth_mode", "stealth-mode":
++			if val == "" || strings.EqualFold(val, "h3") {
++				cand.StealthMode = "h3"
++			} else if strings.EqualFold(val, "salamander") {
++				cand.StealthMode = "salamander"
++			} else {
++				return StealthCandidate{}, fmt.Errorf("unsupported quic-hy2 stealth mode %q (expected h3 or salamander)", val)
++			}
++		case "profile", "quic_hy2_profile", "quic-hy2-profile":
++			normProfile, ok := normalizeQUICHy2Profile(val)
++			if !ok {
++				return StealthCandidate{}, fmt.Errorf("unsupported quic-hy2 profile %q", val)
++			}
++			cand.Profile = normProfile
++		case "rx_mbps", "rx-mbps", "quic_rx_mbps", "quic-rx-mbps":
++			if val != "" {
++				n, err := strconv.ParseUint(val, 10, 32)
++				if err != nil {
++					return StealthCandidate{}, fmt.Errorf("invalid quic-hy2 rx_mbps %q: %w", val, err)
++				}
++				cand.RxMbps = uint32(n)
++			}
++		case "tx_mbps", "tx-mbps", "quic_tx_mbps", "quic-tx-mbps":
++			if val != "" {
++				n, err := strconv.ParseUint(val, 10, 32)
++				if err != nil {
++					return StealthCandidate{}, fmt.Errorf("invalid quic-hy2 tx_mbps %q: %w", val, err)
++				}
++				cand.TxMbps = uint32(n)
++			}
++		case "accept_peer_rx_mbps", "accept-peer-rx-mbps":
++			if val != "" {
++				if _, err := strconv.ParseUint(val, 10, 32); err != nil {
++					return StealthCandidate{}, fmt.Errorf("invalid quic-hy2 accept_peer_rx_mbps %q: %w", val, err)
++				}
++			}
++		}
++	}
++	return cand, nil
++}
++
++func normalizeQUICHy2Profile(raw string) (string, bool) {
++	switch strings.ToLower(strings.TrimSpace(raw)) {
++	case "", "auto", "jitter-bbr":
++		return "jitter-bbr", true
++	case "hybrid-stream":
++		return "hybrid-stream", true
++	case "jitter-brutal":
++		return "jitter-brutal", true
++	case "jitter-cubic":
++		return "jitter-cubic", true
++	case "jitter-bbr-fixed-mtu":
++		return "jitter-bbr-fixed-mtu", true
++	case "baseline":
++		return "baseline", true
++	default:
++		return "", false
++	}
++}
++
++func parseExplicitTLSStealthCandidate(u *url.URL) (StealthCandidate, error) {
++	host, port, err := parseHostAndPort(u, stealthDefaultPort)
++	if err != nil {
++		return StealthCandidate{}, err
++	}
++	cand := StealthCandidate{
++		Scheme: SchemeTLSStealth,
++		Host:   host,
++		Port:   port,
++		ALPNs:  []string{"h2", "http/1.1"},
++	}
++	if u.RawQuery == "" {
++		return cand, nil
++	}
++	values, err := url.ParseQuery(u.RawQuery)
++	if err != nil {
++		return StealthCandidate{}, fmt.Errorf("invalid tls-stealth query: %w", err)
++	}
++	for rawKey, vals := range values {
++		if len(vals) == 0 {
++			continue
++		}
++		val := strings.TrimSpace(vals[len(vals)-1])
++		switch strings.ToLower(strings.TrimSpace(rawKey)) {
++		case "sni":
++			cand.SNI = val
++		case "alpn":
++			if val == "" {
++				continue
++			}
++			alpns, err := parseTLSStealthALPNs(val)
++			if err != nil {
++				return StealthCandidate{}, err
++			}
++			cand.ALPNs = alpns
++		}
++	}
++	return cand, nil
++}
++
++func parseTLSStealthALPNs(raw string) ([]string, error) {
++	parts := strings.Split(raw, ",")
++	out := make([]string, 0, len(parts))
++	seen := make(map[string]bool, len(parts))
++	for _, p := range parts {
++		trimmed := strings.TrimSpace(p)
++		if trimmed == "" {
++			continue
++		}
++		switch strings.ToLower(trimmed) {
++		case "h2":
++			if !seen["h2"] {
++				seen["h2"] = true
++				out = append(out, "h2")
++			}
++		case "http1.1", "http/1.1":
++			if !seen["http/1.1"] {
++				seen["http/1.1"] = true
++				out = append(out, "http/1.1")
++			}
++		default:
++			return nil, fmt.Errorf("unsupported tls-stealth alpn %q (expected h2 or http1.1)", trimmed)
++		}
++	}
++	if len(out) == 0 {
++		return []string{"h2", "http/1.1"}, nil
++	}
++	return out, nil
++}
++
++type dialAttemptOutcome struct {
++	idx  int
++	conn net.Conn
++	err  error
++}
++
++func (e *StealthPeerEntry) dialHappyEyeballs(
++	ctx context.Context,
++	d C.Dialer,
++	bind platform.TCPBindOptions,
++) (net.Conn, error) {
++	total := len(e.Candidates)
++	if total == 0 {
++		return nil, fmt.Errorf("easytier: empty stealth candidate plan")
++	}
++	if total == 1 {
++		dialCtx, cancel := context.WithTimeout(ctx, stealthConnectTimeout)
++		defer cancel()
++		return e.dialOne(dialCtx, e.Candidates[0], d, bind)
++	}
++
++	overallCtx, cancelAll := context.WithTimeout(ctx, stealthConnectTimeout)
++	defer cancelAll()
++
++	results := make(chan dialAttemptOutcome, total)
++	launched := 0
++	completed := 0
++	errs := make([]string, 0, total)
++
++	launchNext := func() {
++		idx := launched
++		cand := e.Candidates[idx]
++		launched++
++		go func() {
++			conn, err := e.dialOne(overallCtx, cand, d, bind)
++			if err == nil && overallCtx.Err() != nil {
++				_ = conn.Close()
++				err = overallCtx.Err()
++				conn = nil
++			}
++			results <- dialAttemptOutcome{idx: idx, conn: conn, err: err}
++		}()
++	}
++
++	staggerFor := func(nextIdx int) time.Duration {
++		prev := e.Candidates[nextIdx-1]
++		next := e.Candidates[nextIdx]
++		if isStealthScheme(prev.Scheme) && !isStealthScheme(next.Scheme) {
++			return vanillaFallbackDelay
++		}
++		return stealthHappyEyeballs
++	}
++
++	launchNext()
++	timer := time.NewTimer(staggerFor(launched))
++	defer timer.Stop()
++
++	for completed < total {
++		var timerCh <-chan time.Time
++		if launched < total {
++			timerCh = timer.C
++		}
++		select {
++		case <-overallCtx.Done():
++			if len(errs) > 0 {
++				return nil, fmt.Errorf("easytier: peer dial timed out (%s): %w", strings.Join(errs, "; "), overallCtx.Err())
++			}
++			return nil, overallCtx.Err()
++
++		case <-timerCh:
++			if launched < total {
++				launchNext()
++				if launched < total {
++					timer.Reset(staggerFor(launched))
++				}
++			}
++
++		case res := <-results:
++			if res.err == nil && res.conn != nil {
++				cancelAll()
++				// Drain any racing attempts in the background so late winners close cleanly.
++				inFlight := launched - completed - 1
++				if inFlight > 0 {
++					go func(remaining int) {
++						for i := 0; i < remaining; i++ {
++							other := <-results
++							if other.conn != nil {
++								_ = other.conn.Close()
++							}
++						}
++					}(inFlight)
++				}
++				return res.conn, nil
++			}
++			completed++
++			cand := e.Candidates[res.idx]
++			errs = append(errs, fmt.Sprintf("%s://%s:%d: %v", cand.Scheme, cand.Host, cand.Port, res.err))
++			// If all launched attempts have already failed, immediately launch the next candidate
++			// without waiting out the Happy-Eyeballs timer.
++			if completed == launched && launched < total {
++				if !timer.Stop() {
++					select {
++					case <-timer.C:
++					default:
++					}
++				}
++				launchNext()
++				if launched < total {
++					timer.Reset(staggerFor(launched))
++				}
++			}
++		}
++	}
++
++	return nil, fmt.Errorf("easytier: all peer transports failed (%s)", strings.Join(errs, "; "))
++}
++
++func (e *StealthPeerEntry) dialOne(
++	ctx context.Context,
++	cand StealthCandidate,
++	d C.Dialer,
++	bind platform.TCPBindOptions,
++) (net.Conn, error) {
++	switch cand.Scheme {
++	case SchemeQUICHy2:
++		return dialQUICHy2(ctx, cand, e.NetworkName, e.NetworkSecret, d, bind)
++	case SchemeTLSStealth:
++		return dialTLSStealth(ctx, cand, e.NetworkName, e.NetworkSecret, d, bind)
++	case "tcp":
++		addr := net.JoinHostPort(cand.Host, strconv.Itoa(int(cand.Port)))
++		return d.DialContext(ctx, tcpNetwork(bind), addr)
++	default:
++		return nil, fmt.Errorf("unsupported candidate scheme %q", cand.Scheme)
++	}
++}
++
++// DeriveAutoSNI matches lovitus/easytier stealth_tls::derive_auto_sni bit-for-bit:
++// BLAKE2b-256("easytier-auto-sni-v1:" || u32_be(len) || network_name) -> "edge-xxxx.net-xxxx.com".
++func DeriveAutoSNI(networkName string) string {
++	h, err := blake2b.New256(nil)
++	if err != nil {
++		panic(err)
++	}
++	_, _ = h.Write([]byte("easytier-auto-sni-v1:"))
++	var lenBuf [4]byte
++	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(networkName)))
++	_, _ = h.Write(lenBuf[:])
++	_, _ = h.Write([]byte(networkName))
++	digest := h.Sum(nil)
++	return fmt.Sprintf(
++		"edge-%02x%02x%02x%02x.net-%02x%02x%02x%02x.com",
++		digest[0], digest[1], digest[2], digest[3],
++		digest[4], digest[5], digest[6], digest[7],
++	)
++}
++
++// ResolveClientSNI resolves SNI precedence: ?sni= > usable domain host > DeriveAutoSNI(networkName).
++func ResolveClientSNI(querySNI, host, networkName string) string {
++	if s := strings.TrimSpace(querySNI); s != "" {
++		return s
++	}
++	if isUsableSNIDomain(host) {
++		return strings.TrimSpace(host)
++	}
++	return DeriveAutoSNI(networkName)
++}
++
++func isUsableSNIDomain(domain string) bool {
++	trimmed := strings.TrimSuffix(strings.TrimSpace(domain), ".")
++	if trimmed == "" {
++		return false
++	}
++	if _, err := netip.ParseAddr(trimmed); err == nil {
++		return false
++	}
++	lower := strings.ToLower(trimmed)
++	if lower == "localhost" || strings.HasSuffix(lower, ".local") {
++		return false
++	}
++	return true
++}
++
++func buildStealthTLS13ClientConfig(sni string, alpns []string) *mtls.Config {
++	return &mtls.Config{
++		ServerName:         sni,
++		NextProtos:         alpns,
++		MinVersion:         mtls.VersionTLS13,
++		MaxVersion:         mtls.VersionTLS13,
++		InsecureSkipVerify: true, // Peer identity is mutually authenticated via RFC 8446 TLS 1.3 EKM HMAC.
++		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
++			if len(rawCerts) == 0 {
++				return errors.New("easytier stealth: missing server TLS certificate")
++			}
++			_, err := x509.ParseCertificate(rawCerts[0])
++			return err
++		},
++	}
++}
++
++func deriveDomainScopedKey(domainPrefix, networkName, networkSecret string) [32]byte {
++	h := sha256.New()
++	_, _ = h.Write([]byte(domainPrefix))
++	var lenBuf [4]byte
++	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(networkName)))
++	_, _ = h.Write(lenBuf[:])
++	_, _ = h.Write([]byte(networkName))
++	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(networkSecret)))
++	_, _ = h.Write(lenBuf[:])
++	_, _ = h.Write([]byte(networkSecret))
++	var out [32]byte
++	copy(out[:], h.Sum(nil))
++	return out
++}
++
++func computeAuthHMAC(key [32]byte, parts ...[]byte) [32]byte {
++	mac := hmac.New(sha256.New, key[:])
++	for _, p := range parts {
++		_, _ = mac.Write(p)
++	}
++	var out [32]byte
++	copy(out[:], mac.Sum(nil))
++	return out
++}
++
++func dialTLSStealth(
++	ctx context.Context,
++	cand StealthCandidate,
++	networkName string,
++	networkSecret string,
++	d C.Dialer,
++	bind platform.TCPBindOptions,
++) (net.Conn, error) {
++	addr := net.JoinHostPort(cand.Host, strconv.Itoa(int(cand.Port)))
++	rawConn, err := d.DialContext(ctx, tcpNetwork(bind), addr)
++	if err != nil {
++		return nil, err
++	}
++	if tcpConn, ok := rawConn.(*net.TCPConn); ok {
++		_ = tcpConn.SetNoDelay(true)
++	}
++
++	alpns := cand.ALPNs
++	if len(alpns) == 0 {
++		alpns = []string{"h2", "http/1.1"}
++	}
++	sni := ResolveClientSNI(cand.SNI, cand.Host, networkName)
++	tlsConn := mtls.Client(rawConn, buildStealthTLS13ClientConfig(sni, alpns))
++
++	authCtx, cancel := context.WithTimeout(ctx, tlsStealthAuthTimeout)
++	defer cancel()
++	if deadline, ok := authCtx.Deadline(); ok {
++		_ = tlsConn.SetDeadline(deadline)
++	}
++	stopCancel := context.AfterFunc(authCtx, func() {
++		_ = tlsConn.SetDeadline(time.Now())
++	})
++	defer stopCancel()
++
++	if err := tlsConn.HandshakeContext(authCtx); err != nil {
++		_ = rawConn.Close()
++		return nil, fmt.Errorf("tls-stealth handshake failed: %w", err)
++	}
++
++	state := tlsConn.ConnectionState()
++	ekm, err := state.ExportKeyingMaterial(tlsStealthEKMLabel, nil, 32)
++	if err != nil {
++		_ = tlsConn.Close()
++		return nil, fmt.Errorf("tls-stealth EKM export failed: %w", err)
++	}
++
++	authKey := deriveDomainScopedKey("easytier-tls-stealth-auth-v1:", networkName, networkSecret)
++	var clientNonce [16]byte
++	if _, err := io.ReadFull(rand.Reader, clientNonce[:]); err != nil {
++		_ = tlsConn.Close()
++		return nil, err
++	}
++	clientMAC := computeAuthHMAC(authKey, []byte("client-auth-v1"), ekm, clientNonce[:])
++
++	var padByte [1]byte
++	_, _ = io.ReadFull(rand.Reader, padByte[:])
++	padLen := int(padByte[0]) % (maxAuthPaddingLen + 1)
++
++	frame := make([]byte, tlsStealthHeaderLen+padLen)
++	copy(frame[:4], tlsStealthAuthMagic[:])
++	copy(frame[4:20], clientNonce[:])
++	copy(frame[20:52], clientMAC[:])
++	binary.BigEndian.PutUint16(frame[52:54], uint16(padLen))
++	if padLen > 0 {
++		_, _ = io.ReadFull(rand.Reader, frame[54:])
++	}
++
++	if _, err := tlsConn.Write(frame); err != nil {
++		_ = tlsConn.Close()
++		return nil, fmt.Errorf("tls-stealth auth write failed: %w", err)
++	}
++
++	var replyHdr [tlsStealthHeaderLen]byte
++	if _, err := io.ReadFull(tlsConn, replyHdr[:]); err != nil {
++		_ = tlsConn.Close()
++		return nil, fmt.Errorf("tls-stealth auth read failed: %w", err)
++	}
++	if [4]byte(replyHdr[:4]) != tlsStealthAuthMagic {
++		_ = tlsConn.Close()
++		return nil, errors.New("tls-stealth server rejected auth or returned HTTP decoy")
++	}
++
++	var serverNonce [16]byte
++	copy(serverNonce[:], replyHdr[4:20])
++	serverTag := replyHdr[20:52]
++	serverPadLen := int(binary.BigEndian.Uint16(replyHdr[52:54]))
++	if serverPadLen > maxAuthPaddingLen {
++		_ = tlsConn.Close()
++		return nil, fmt.Errorf("tls-stealth server padding %d exceeds maximum", serverPadLen)
++	}
++	if serverPadLen > 0 {
++		var discard [maxAuthPaddingLen]byte
++		if _, err := io.ReadFull(tlsConn, discard[:serverPadLen]); err != nil {
++			_ = tlsConn.Close()
++			return nil, fmt.Errorf("tls-stealth server padding read failed: %w", err)
++		}
++	}
++
++	expectedServerMAC := computeAuthHMAC(authKey, []byte("server-auth-v1"), ekm, clientNonce[:], serverNonce[:])
++	if !hmac.Equal(serverTag, expectedServerMAC[:]) {
++		_ = tlsConn.Close()
++		return nil, errors.New("tls-stealth server mutual HMAC verification failed")
++	}
++
++	stopCancel()
++	_ = tlsConn.SetDeadline(time.Time{})
++	return tlsConn, nil
++}
++
++func resolveQUICCandidateAddrs(
++	ctx context.Context,
++	host string,
++	port uint16,
++	bind platform.TCPBindOptions,
++) ([]netip.AddrPort, error) {
++	if ip, err := netip.ParseAddr(host); err == nil {
++		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), port)}, nil
++	}
++	var (
++		ips []netip.Addr
++		err error
++	)
++	switch {
++	case bind.OnlyV6 || bind.Context.IPVersion == platform.IPVersionV6:
++		ips, err = resolver.LookupIPv6WithResolver(ctx, host, resolver.ProxyServerHostResolver)
++	case bind.Context.IPVersion == platform.IPVersionV4:
++		ips, err = resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
++	default:
++		ips, err = resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
++	}
++	if err != nil {
++		return nil, err
++	}
++	if len(ips) == 0 {
++		return nil, fmt.Errorf("no IP addresses resolved for %q", host)
++	}
++	out := make([]netip.AddrPort, 0, len(ips))
++	for _, ip := range ips {
++		out = append(out, netip.AddrPortFrom(ip.Unmap(), port))
++	}
++	return out, nil
++}
++
++func dialQUICHy2(
++	ctx context.Context,
++	cand StealthCandidate,
++	networkName string,
++	networkSecret string,
++	d C.Dialer,
++	bind platform.TCPBindOptions,
++) (net.Conn, error) {
++	addrs, err := resolveQUICCandidateAddrs(ctx, cand.Host, cand.Port, bind)
++	if err != nil {
++		return nil, fmt.Errorf("quic-hy2 resolve failed: %w", err)
++	}
++	var lastErr error
++	for _, addrPort := range addrs {
++		conn, err := dialQUICHy2Addr(ctx, cand, addrPort, networkName, networkSecret, d)
++		if err == nil {
++			return conn, nil
++		}
++		lastErr = err
++		if ctx.Err() != nil {
++			break
++		}
++	}
++	return nil, lastErr
++}
++
++func dialQUICHy2Addr(
++	ctx context.Context,
++	cand StealthCandidate,
++	remoteAddr netip.AddrPort,
++	networkName string,
++	networkSecret string,
++	d C.Dialer,
++) (net.Conn, error) {
++	udpNetwork := "udp"
++	if remoteAddr.Addr().Is4() {
++		udpNetwork = "udp4"
++	} else if remoteAddr.Addr().Is6() {
++		udpNetwork = "udp6"
++	}
++	rawPC, err := d.ListenPacket(ctx, udpNetwork, "", remoteAddr)
++	if err != nil {
++		return nil, fmt.Errorf("quic-hy2 bind udp failed: %w", err)
++	}
++
++	pconn := rawPC
++	initialPacketSize := uint16(1200)
++	if cand.StealthMode == "salamander" {
++		psk := deriveDomainScopedKey("easytier-salamander-v2:", networkName, networkSecret)
++		pconn = newSalamanderPacketConn(rawPC, psk)
++	}
++
++	transport := &quic.Transport{
++		Conn: pconn,
++	}
++	transport.SetCreatedConn(true)
++	transport.SetSingleUse(true)
++
++	sni := ResolveClientSNI(cand.SNI, cand.Host, networkName)
++	tlsCfg := buildStealthTLS13ClientConfig(sni, []string{"h3"})
++	quicCfg := &quic.Config{
++		MaxIdleTimeout:                 quicHy2MaxIdleTimeout,
++		KeepAlivePeriod:                0, // Rely on EasyTier session traffic/heartbeats; zero extra radio wakeups.
++		EnableDatagrams:                true,
++		MaxIncomingStreams:             32,
++		MaxIncomingUniStreams:          64,
++		InitialStreamReceiveWindow:     4 * 1024 * 1024,
++		MaxStreamReceiveWindow:         16 * 1024 * 1024,
++		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
++		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
++		InitialPacketSize:              initialPacketSize,
++	}
++
++	udpDest := net.UDPAddrFromAddrPort(remoteAddr)
++	qconn, err := transport.Dial(ctx, udpDest, tlsCfg, quicCfg)
++	if err != nil {
++		_ = transport.Close()
++		_ = pconn.Close()
++		return nil, fmt.Errorf("quic-hy2 QUIC handshake failed: %w", err)
++	}
++
++	closeOnFail := func() {
++		_ = qconn.CloseWithError(0x0100, "")
++		_ = transport.Close()
++		_ = pconn.Close()
++	}
++
++	authCtx, cancelAuth := context.WithTimeout(ctx, quicHy2AuthTimeout)
++	defer cancelAuth()
++
++	tlsState := qconn.ConnectionState().TLS
++	ekm, err := tlsState.ExportKeyingMaterial(quicHy2EKMLabel, nil, 32)
++	if err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 EKM export failed: %w", err)
++	}
++
++	// Open unidirectional RFC 9114 §6.2.1 HTTP/3 Control Stream (`0x00 || SETTINGS`).
++	// Must remain open for the lifetime of the QUIC connection.
++	ctrlSend, err := qconn.OpenUniStreamSync(authCtx)
++	if err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 open H3 control stream failed: %w", err)
++	}
++	if deadline, ok := authCtx.Deadline(); ok {
++		_ = ctrlSend.SetWriteDeadline(deadline)
++	}
++	if _, err := ctrlSend.Write(h3ControlSettings[:]); err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 write H3 SETTINGS failed: %w", err)
++	}
++	_ = ctrlSend.SetWriteDeadline(time.Time{})
++
++	// Open bidirectional Control Stream 0 for mutual EKM HMAC auth and reliable framing.
++	stream0, err := qconn.OpenStreamSync(authCtx)
++	if err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 open Stream 0 failed: %w", err)
++	}
++	if deadline, ok := authCtx.Deadline(); ok {
++		_ = stream0.SetDeadline(deadline)
++	}
++
++	authKey := deriveDomainScopedKey("easytier-quic-hy2-auth-v2:", networkName, networkSecret)
++	var clientNonce [16]byte
++	if _, err := io.ReadFull(rand.Reader, clientNonce[:]); err != nil {
++		closeOnFail()
++		return nil, err
++	}
++	clientMAC := computeAuthHMAC(authKey, []byte("client"), ekm, clientNonce[:])
++	localRxBps := uint64(cand.RxMbps) * bytesPerMegabit
++
++	// Emit random non-capability H3 GREASE (`0x21`) padding (16..47 bytes < 64 -> 1-byte varint)
++	// so the server treats `peer_supports_dgram_frag` as false and never sends fragmented datagrams.
++	var padSeed [1]byte
++	_, _ = io.ReadFull(rand.Reader, padSeed[:])
++	greaseLen := 16 + int(padSeed[0]&0x1f)
++	preface := make([]byte, quicHy2AuthFixedLen+2+greaseLen)
++	copy(preface[:4], quicHy2PrefaceHeader[:])
++	copy(preface[4:20], clientNonce[:])
++	copy(preface[20:52], clientMAC[:])
++	binary.BigEndian.PutUint64(preface[52:60], localRxBps)
++	preface[60] = h3GreaseFrameType
++	preface[61] = byte(greaseLen)
++	_, _ = io.ReadFull(rand.Reader, preface[62:])
++	// Flip first byte if it accidentally collides with dgram-frag capability tag prefix.
++	capTag := computeAuthHMAC(authKey, []byte("et-hy2-cap-dgram-frag-v1"), ekm, clientNonce[:])
++	if hmac.Equal(preface[62:70], capTag[:8]) {
++		preface[62] ^= 0xff
++	}
++
++	if _, err := stream0.Write(preface); err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 auth write failed: %w", err)
++	}
++
++	var reply [quicHy2AuthFixedLen]byte
++	if _, err := io.ReadFull(stream0, reply[:]); err != nil {
++		closeOnFail()
++		return nil, fmt.Errorf("quic-hy2 server auth read failed: %w", err)
++	}
++	if [4]byte(reply[:4]) != quicHy2PrefaceHeader {
++		closeOnFail()
++		return nil, errors.New("quic-hy2 server rejected auth or returned HTTP/3 decoy")
++	}
++
++	var serverNonce [16]byte
++	copy(serverNonce[:], reply[4:20])
++	serverTag := reply[20:52]
++	peerRxBps := binary.BigEndian.Uint64(reply[52:60])
++
++	expectedServerMAC := computeAuthHMAC(authKey, []byte("server"), ekm, clientNonce[:], serverNonce[:])
++	if !hmac.Equal(serverTag, expectedServerMAC[:]) {
++		closeOnFail()
++		return nil, errors.New("quic-hy2 server mutual HMAC verification failed")
++	}
++
++	if err := consumeH3GreaseFrame(stream0); err != nil {
++		closeOnFail()
++		return nil, err
++	}
++	_ = stream0.SetDeadline(time.Time{})
++
++	applyQUICHy2CongestionControl(qconn, cand, peerRxBps)
++
++	return newQUICHy2Conn(
++		qconn,
++		transport,
++		pconn,
++		stream0,
++		ctrlSend,
++		cand.Profile == "hybrid-stream",
++	), nil
++}
++
++func consumeH3GreaseFrame(r io.Reader) error {
++	var hdr [2]byte
++	if _, err := io.ReadFull(r, hdr[:]); err != nil {
++		return fmt.Errorf("quic-hy2 GREASE header read failed: %w", err)
++	}
++	if hdr[0] != h3GreaseFrameType {
++		return fmt.Errorf("quic-hy2 expected H3 GREASE frame 0x21, got 0x%02x", hdr[0])
++	}
++	var padLen int
++	switch hdr[1] >> 6 {
++	case 0:
++		padLen = int(hdr[1] & 0x3f)
++	case 1:
++		var low [1]byte
++		if _, err := io.ReadFull(r, low[:]); err != nil {
++			return fmt.Errorf("quic-hy2 GREASE length read failed: %w", err)
++		}
++		padLen = int(binary.BigEndian.Uint16([]byte{hdr[1] & 0x3f, low[0]}))
++	default:
++		return errors.New("quic-hy2 GREASE frame length exceeds bound")
++	}
++	if padLen > maxAuthPaddingLen {
++		return fmt.Errorf("quic-hy2 GREASE padding %d exceeds 128 bytes", padLen)
++	}
++	if padLen > 0 {
++		var discard [maxAuthPaddingLen]byte
++		if _, err := io.ReadFull(r, discard[:padLen]); err != nil {
++			return fmt.Errorf("quic-hy2 GREASE payload read failed: %w", err)
++		}
++	}
++	return nil
++}
++
++func applyQUICHy2CongestionControl(qconn *quic.Conn, cand StealthCandidate, peerRxBps uint64) {
++	if cand.TxMbps > 0 && cand.Profile != "jitter-cubic" {
++		txBps := uint64(cand.TxMbps) * bytesPerMegabit
++		if peerRxBps > 0 && peerRxBps < txBps {
++			txBps = peerRxBps
++		}
++		if txBps > 0 {
++			qconn.SetCongestionControl(congestionv2.NewBrutalSender(txBps))
++			return
++		}
++	}
++	switch cand.Profile {
++	case "jitter-cubic":
++		tuicCommon.SetCongestionController(qconn, "cubic", 32, "")
++	case "baseline":
++		// Keep quic-go default congestion controller.
++	default:
++		tuicCommon.SetCongestionController(qconn, "bbr", 32, "")
++	}
++}
++
++// salamanderPacketConn implements lovitus/easytier Salamander v2 UDP obfuscation:
++// 8-byte SplitMix64 whitened salt + BLAKE2b-256(psk || salt) 32-byte cyclic XOR keystream.
++type salamanderPacketConn struct {
++	net.PacketConn
++	psk     [32]byte
++	saltK0  uint64
++	saltK1  uint64
++	counter atomic.Uint64
++}
++
++func newSalamanderPacketConn(inner net.PacketConn, psk [32]byte) net.PacketConn {
++	var seed [16]byte
++	_, _ = io.ReadFull(rand.Reader, seed[:])
++	return &salamanderPacketConn{
++		PacketConn: inner,
++		psk:        psk,
++		saltK0:     binary.LittleEndian.Uint64(seed[:8]),
++		saltK1:     binary.LittleEndian.Uint64(seed[8:16]),
++	}
++}
++
++func whitenSalamanderSalt(seq, key0, key1 uint64) [salamanderSaltLen]byte {
++	z := seq + key0 + 0x9e37_79b9_7f4a_7c15
++	z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
++	z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
++	z = z ^ (z >> 31) ^ key1
++	var salt [salamanderSaltLen]byte
++	binary.LittleEndian.PutUint64(salt[:], z)
++	return salt
++}
++
++func salamanderPacketKey(psk [32]byte, salt [salamanderSaltLen]byte) [32]byte {
++	h, err := blake2b.New256(nil)
++	if err != nil {
++		panic(err)
++	}
++	_, _ = h.Write(psk[:])
++	_, _ = h.Write(salt[:])
++	var out [32]byte
++	copy(out[:], h.Sum(nil))
++	return out
++}
++
++func xorKeystream(dst, src []byte, key [32]byte) {
++	for i := range src {
++		dst[i] = src[i] ^ key[i&31]
++	}
++}
++
++func (s *salamanderPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	seq := s.counter.Add(1) - 1
++	salt := whitenSalamanderSalt(seq, s.saltK0, s.saltK1)
++	key := salamanderPacketKey(s.psk, salt)
++
++	var stackBuf [2048]byte
++	var wire []byte
++	if salamanderSaltLen+len(p) <= len(stackBuf) {
++		wire = stackBuf[:salamanderSaltLen+len(p)]
++	} else {
++		wire = make([]byte, salamanderSaltLen+len(p))
++	}
++	copy(wire[:salamanderSaltLen], salt[:])
++	xorKeystream(wire[salamanderSaltLen:], p, key)
++
++	if _, err := s.PacketConn.WriteTo(wire, addr); err != nil {
++		return 0, err
++	}
++	return len(p), nil
++}
++
++func (s *salamanderPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	var stackBuf [2048]byte
++	var scratch []byte
++	if len(p)+salamanderSaltLen <= len(stackBuf) {
++		scratch = stackBuf[:len(p)+salamanderSaltLen]
++	} else {
++		scratch = make([]byte, len(p)+salamanderSaltLen)
++	}
++	for {
++		n, addr, err := s.PacketConn.ReadFrom(scratch)
++		if err != nil {
++			return 0, nil, err
++		}
++		if n <= salamanderSaltLen {
++			// Ignore truncated or stray non-Salamander UDP noise.
++			continue
++		}
++		var salt [salamanderSaltLen]byte
++		copy(salt[:], scratch[:salamanderSaltLen])
++		key := salamanderPacketKey(s.psk, salt)
++		plainLen := n - salamanderSaltLen
++		if plainLen > len(p) {
++			plainLen = len(p)
++		}
++		xorKeystream(p[:plainLen], scratch[salamanderSaltLen:salamanderSaltLen+plainLen], key)
++		return plainLen, addr, nil
++	}
++}
++
++// quicHy2Conn adapts an authenticated lovitus/easytier quic-hy2 session
++// (Stream 0 + unidirectional L4Mux/Hybrid shards + RFC 9221 QUIC Datagrams)
++// to the 4-byte length-prefixed TCPTunnelHeader net.Conn stream expected by EasyTier WASM.
++type quicHy2Conn struct {
++	qconn        *quic.Conn
++	transport    *quic.Transport
++	pconn        net.PacketConn
++	stream0      *quic.Stream
++	ctrlSend     *quic.SendStream
++	hybridStream bool
++
++	rxCh      chan []byte
++	rxErrOnce sync.Once
++	rxErr     error
++	doneCh    chan struct{}
++	closeOnce sync.Once
++
++	readMu       sync.Mutex
++	readRem      []byte
++	readDeadline atomic.Value // time.Time
++
++	writeMu sync.Mutex
++	txBuf   []byte
++}
++
++func newQUICHy2Conn(
++	qconn *quic.Conn,
++	transport *quic.Transport,
++	pconn net.PacketConn,
++	stream0 *quic.Stream,
++	ctrlSend *quic.SendStream,
++	hybridStream bool,
++) *quicHy2Conn {
++	c := &quicHy2Conn{
++		qconn:        qconn,
++		transport:    transport,
++		pconn:        pconn,
++		stream0:      stream0,
++		ctrlSend:     ctrlSend,
++		hybridStream: hybridStream,
++		rxCh:         make(chan []byte, quicHy2RxQueueCapacity),
++		doneCh:       make(chan struct{}),
++	}
++	go c.readFramedStreamLoop(stream0, true)
++	go c.acceptUniStreamsLoop()
++	go c.receiveDatagramsLoop()
++	return c
++}
++
++func (c *quicHy2Conn) failRx(err error) {
++	if err == nil {
++		err = io.EOF
++	}
++	c.rxErrOnce.Do(func() {
++		c.rxErr = err
++	})
++	_ = c.Close()
++}
++
++func (c *quicHy2Conn) pushFrame(frame []byte) bool {
++	select {
++	case <-c.doneCh:
++		return false
++	case c.rxCh <- frame:
++		return true
++	}
++}
++
++func (c *quicHy2Conn) readFramedStreamLoop(r io.Reader, fatalOnEOF bool) {
++	var lenHdr [tcpTunnelHeaderSize]byte
++	for {
++		if _, err := io.ReadFull(r, lenHdr[:]); err != nil {
++			if fatalOnEOF || (!errors.Is(err, io.EOF) && !isIgnorableUniReset(err)) {
++				c.failRx(err)
++			}
++			return
++		}
++		bodyLen := int(binary.LittleEndian.Uint32(lenHdr[:]))
++		if bodyLen < peerManagerHeaderSize || bodyLen > maxEasyTierFrameSize {
++			c.failRx(fmt.Errorf("quic-hy2 invalid frame length %d", bodyLen))
++			return
++		}
++		frame := make([]byte, tcpTunnelHeaderSize+bodyLen)
++		copy(frame[:tcpTunnelHeaderSize], lenHdr[:])
++		if _, err := io.ReadFull(r, frame[tcpTunnelHeaderSize:]); err != nil {
++			if fatalOnEOF || (!errors.Is(err, io.EOF) && !isIgnorableUniReset(err)) {
++				c.failRx(err)
++			}
++			return
++		}
++		if !c.pushFrame(frame) {
++			return
++		}
++	}
++}
++
++func isIgnorableUniReset(err error) bool {
++	var streamErr *quic.StreamError
++	return errors.As(err, &streamErr)
++}
++
++func (c *quicHy2Conn) acceptUniStreamsLoop() {
++	ctx := c.qconn.Context()
++	for {
++		uni, err := c.qconn.AcceptUniStream(ctx)
++		if err != nil {
++			c.failRx(err)
++			return
++		}
++		go c.handleUniStream(uni)
++	}
++}
++
++func (c *quicHy2Conn) handleUniStream(uni *quic.ReceiveStream) {
++	var tag [1]byte
++	if _, err := io.ReadFull(uni, tag[:]); err != nil {
++		return
++	}
++	switch tag[0] {
++	case h3StreamTypeControl:
++		var scratch [256]byte
++		for {
++			if _, err := uni.Read(scratch[:]); err != nil {
++				return
++			}
++		}
++	case etL4MuxStreamMagic:
++		c.readFramedStreamLoop(uni, true)
++	case etDataStreamMagic:
++		c.readFramedStreamLoop(uni, false)
++	default:
++		uni.CancelRead(0)
++	}
++}
++
++func (c *quicHy2Conn) receiveDatagramsLoop() {
++	ctx := c.qconn.Context()
++	for {
++		dgram, err := c.qconn.ReceiveDatagram(ctx)
++		if err != nil {
++			c.failRx(err)
++			return
++		}
++		if len(dgram) < peerManagerHeaderSize || len(dgram) > maxEasyTierFrameSize {
++			continue
++		}
++		// Drop unexpected 0x7f 0xa5 fragment envelopes defensively.
++		if dgram[8] == 0x7f && dgram[9] == 0xa5 {
++			continue
++		}
++		frame := make([]byte, tcpTunnelHeaderSize+len(dgram))
++		binary.LittleEndian.PutUint32(frame[:tcpTunnelHeaderSize], uint32(len(dgram)))
++		copy(frame[tcpTunnelHeaderSize:], dgram)
++		if !c.pushFrame(frame) {
++			return
++		}
++	}
++}
++
++func (c *quicHy2Conn) Read(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++
++	if len(c.readRem) > 0 {
++		n := copy(p, c.readRem)
++		c.readRem = c.readRem[n:]
++		return n, nil
++	}
++
++	var deadlineCh <-chan time.Time
++	var timer *time.Timer
++	if dl, ok := c.readDeadline.Load().(time.Time); ok && !dl.IsZero() {
++		rem := time.Until(dl)
++		if rem <= 0 {
++			return 0, os.ErrDeadlineExceeded
++		}
++		timer = time.NewTimer(rem)
++		defer timer.Stop()
++		deadlineCh = timer.C
++	}
++
++	select {
++	case frame := <-c.rxCh:
++		n := copy(p, frame)
++		if n < len(frame) {
++			c.readRem = frame[n:]
++		}
++		return n, nil
++	case <-deadlineCh:
++		return 0, os.ErrDeadlineExceeded
++	case <-c.doneCh:
++		select {
++		case frame := <-c.rxCh:
++			n := copy(p, frame)
++			if n < len(frame) {
++				c.readRem = frame[n:]
++			}
++			return n, nil
++		default:
++			if c.rxErr != nil {
++				return 0, c.rxErr
++			}
++			return 0, io.EOF
++		}
++	}
++}
++
++func (c *quicHy2Conn) Write(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	select {
++	case <-c.doneCh:
++		return 0, net.ErrClosed
++	default:
++	}
++
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
++
++	var buf []byte
++	if len(c.txBuf) == 0 {
++		buf = p
++	} else {
++		c.txBuf = append(c.txBuf, p...)
++		buf = c.txBuf
++	}
++
++	offset := 0
++	for len(buf)-offset >= tcpTunnelHeaderSize {
++		bodyLen := int(binary.LittleEndian.Uint32(buf[offset : offset+tcpTunnelHeaderSize]))
++		if bodyLen < peerManagerHeaderSize || bodyLen > maxEasyTierFrameSize {
++			_ = c.Close()
++			return 0, fmt.Errorf("quic-hy2 invalid outbound frame length %d", bodyLen)
++		}
++		frameLen := tcpTunnelHeaderSize + bodyLen
++		if len(buf)-offset < frameLen {
++			break
++		}
++		frame := buf[offset : offset+frameLen]
++		if err := c.sendOneFrameLocked(frame); err != nil {
++			return 0, err
++		}
++		offset += frameLen
++	}
++
++	rem := buf[offset:]
++	if len(rem) == 0 {
++		if len(c.txBuf) > 0 {
++			c.txBuf = c.txBuf[:0]
++		}
++	} else {
++		c.txBuf = append(c.txBuf[:0], rem...)
++	}
++	return len(p), nil
++}
++
++func (c *quicHy2Conn) sendOneFrameLocked(frame []byte) error {
++	body := frame[tcpTunnelHeaderSize:]
++	if !c.hybridStream && len(body) >= peerManagerHeaderSize {
++		pktType := body[8]
++		if pktType == etPacketTypeData || pktType == etPacketTypePing || pktType == etPacketTypePong {
++			dgram := make([]byte, len(body))
++			copy(dgram, body)
++			err := c.qconn.SendDatagram(dgram)
++			if err == nil {
++				return nil
++			}
++			var tooLarge *quic.DatagramTooLargeError
++			if !errors.As(err, &tooLarge) && !strings.Contains(err.Error(), "datagram") {
++				return err
++			}
++			// Fall through to reliable Stream 0 when frame exceeds QUIC datagram MTU.
++		}
++	}
++	_, err := c.stream0.Write(frame)
++	return err
++}
++
++func (c *quicHy2Conn) Close() error {
++	var err error
++	c.closeOnce.Do(func() {
++		close(c.doneCh)
++		err = c.qconn.CloseWithError(0x0100, "")
++		_ = c.transport.Close()
++		_ = c.pconn.Close()
++	})
++	return err
++}
++
++func (c *quicHy2Conn) LocalAddr() net.Addr {
++	return c.qconn.LocalAddr()
++}
++
++func (c *quicHy2Conn) RemoteAddr() net.Addr {
++	return c.qconn.RemoteAddr()
++}
++
++func (c *quicHy2Conn) SetDeadline(t time.Time) error {
++	c.readDeadline.Store(t)
++	return c.stream0.SetWriteDeadline(t)
++}
++
++func (c *quicHy2Conn) SetReadDeadline(t time.Time) error {
++	c.readDeadline.Store(t)
++	return nil
++}
++
++func (c *quicHy2Conn) SetWriteDeadline(t time.Time) error {
++	return c.stream0.SetWriteDeadline(t)
++}
+diff --git a/core/Clash.Meta/component/easytier/stealth_test.go b/core/Clash.Meta/component/easytier/stealth_test.go
+new file mode 100644
+index 0000000..941d3b0
+--- /dev/null
++++ b/core/Clash.Meta/component/easytier/stealth_test.go
+@@ -0,0 +1,811 @@
++package easytier
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/binary"
++	"errors"
++	"io"
++	"math/big"
++	"net"
++	"net/netip"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/dialer"
++
++	"github.com/easytier/easytier/easytier-go/platform"
++	"github.com/metacubex/quic-go"
++	mtls "github.com/metacubex/tls"
++)
++
++func generateEphemeralTestCert(t *testing.T, sni string) mtls.Certificate {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatalf("GenerateKey: %v", err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1337),
++		Subject:      pkix.Name{CommonName: sni},
++		DNSNames:     []string{sni},
++		NotBefore:    time.Now().Add(-2 * time.Hour),
++		NotAfter:     time.Now().Add(90 * 24 * time.Hour),
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatalf("CreateCertificate: %v", err)
++	}
++	return mtls.Certificate{
++		Certificate: [][]byte{der},
++		PrivateKey:  priv,
++	}
++}
++
++func makeEasyTierTestFrame(pktType byte, payload []byte) []byte {
++	bodyLen := peerManagerHeaderSize + len(payload)
++	frame := make([]byte, tcpTunnelHeaderSize+bodyLen)
++	binary.LittleEndian.PutUint32(frame[:4], uint32(bodyLen))
++	binary.LittleEndian.PutUint32(frame[4:8], 101)
++	binary.LittleEndian.PutUint32(frame[8:12], 202)
++	frame[12] = pktType
++	frame[13] = 0
++	frame[14] = 1
++	frame[15] = 0
++	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(payload)))
++	copy(frame[20:], payload)
++	return frame
++}
++
++func readEasyTierTestFrame(r io.Reader) (byte, []byte, error) {
++	var lenHdr [4]byte
++	if _, err := io.ReadFull(r, lenHdr[:]); err != nil {
++		return 0, nil, err
++	}
++	bodyLen := int(binary.LittleEndian.Uint32(lenHdr[:]))
++	body := make([]byte, bodyLen)
++	if _, err := io.ReadFull(r, body); err != nil {
++		return 0, nil, err
++	}
++	return body[8], body[peerManagerHeaderSize:], nil
++}
++
++func startMockTLSStealthServer(
++	t *testing.T,
++	addr string,
++	networkName string,
++	networkSecret string,
++	acceptedCount *atomic.Int32,
++) *net.TCPAddr {
++	t.Helper()
++	ln, err := net.Listen("tcp", addr)
++	if err != nil {
++		t.Fatalf("Listen tcp %s: %v", addr, err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++
++	sni := DeriveAutoSNI(networkName)
++	cert := generateEphemeralTestCert(t, sni)
++	tlsCfg := &mtls.Config{
++		Certificates: []mtls.Certificate{cert},
++		NextProtos:   []string{"h2", "http/1.1"},
++		MinVersion:   mtls.VersionTLS13,
++		MaxVersion:   mtls.VersionTLS13,
++	}
++	authKey := deriveDomainScopedKey("easytier-tls-stealth-auth-v1:", networkName, networkSecret)
++
++	go func() {
++		for {
++			raw, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				defer c.Close()
++				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
++				tc := mtls.Server(c, tlsCfg)
++				if err := tc.Handshake(); err != nil {
++					return
++				}
++				state := tc.ConnectionState()
++				ekm, err := state.ExportKeyingMaterial(tlsStealthEKMLabel, nil, 32)
++				if err != nil {
++					return
++				}
++				var hdr [tlsStealthHeaderLen]byte
++				if _, err := io.ReadFull(tc, hdr[:]); err != nil {
++					return
++				}
++				if [4]byte(hdr[:4]) != tlsStealthAuthMagic {
++					_, _ = tc.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
++					return
++				}
++				var clientNonce [16]byte
++				copy(clientNonce[:], hdr[4:20])
++				clientTag := hdr[20:52]
++				padLen := int(binary.BigEndian.Uint16(hdr[52:54]))
++				if padLen > maxAuthPaddingLen {
++					return
++				}
++				if padLen > 0 {
++					var pad [maxAuthPaddingLen]byte
++					if _, err := io.ReadFull(tc, pad[:padLen]); err != nil {
++						return
++					}
++				}
++				expectedClient := computeAuthHMAC(authKey, []byte("client-auth-v1"), ekm, clientNonce[:])
++				if !hmac.Equal(clientTag, expectedClient[:]) {
++					// Emit HTTP/1.1 404 decoy just like lovitus/easytier.
++					_, _ = tc.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 19\r\n\r\n404 page not found\n"))
++					return
++				}
++				var serverNonce [16]byte
++				_, _ = io.ReadFull(rand.Reader, serverNonce[:])
++				serverMAC := computeAuthHMAC(authKey, []byte("server-auth-v1"), ekm, clientNonce[:], serverNonce[:])
++				reply := make([]byte, tlsStealthHeaderLen+7)
++				copy(reply[:4], tlsStealthAuthMagic[:])
++				copy(reply[4:20], serverNonce[:])
++				copy(reply[20:52], serverMAC[:])
++				binary.BigEndian.PutUint16(reply[52:54], 7)
++				if _, err := tc.Write(reply); err != nil {
++					return
++				}
++				if acceptedCount != nil {
++					acceptedCount.Add(1)
++				}
++				// Echo framed ZCPackets back with "-tls-reply" suffix.
++				for {
++					pktType, payload, err := readEasyTierTestFrame(tc)
++					if err != nil {
++						return
++					}
++					resp := makeEasyTierTestFrame(pktType, append(payload, []byte("-tls-ok")...))
++					if _, err := tc.Write(resp); err != nil {
++						return
++					}
++				}
++			}(raw)
++		}
++	}()
++	return ln.Addr().(*net.TCPAddr)
++}
++
++type quicServerStats struct {
++	accepted       atomic.Int32
++	lastClientRx   atomic.Uint64
++	gotCtrlStream  atomic.Bool
++	gotDatagramPkt atomic.Int32
++	gotStream0Pkt  atomic.Int32
++}
++
++func startMockQUICHy2Server(
++	t *testing.T,
++	addr string,
++	networkName string,
++	networkSecret string,
++	salamander bool,
++	serverRxMbps uint32,
++	stats *quicServerStats,
++) *net.UDPAddr {
++	t.Helper()
++	udpAddr, err := net.ResolveUDPAddr("udp4", addr)
++	if err != nil {
++		t.Fatalf("ResolveUDPAddr: %v", err)
++	}
++	rawUDP, err := net.ListenUDP("udp4", udpAddr)
++	if err != nil {
++		t.Fatalf("ListenUDP %s: %v", addr, err)
++	}
++	var pc net.PacketConn = rawUDP
++	if salamander {
++		psk := deriveDomainScopedKey("easytier-salamander-v2:", networkName, networkSecret)
++		pc = newSalamanderPacketConn(rawUDP, psk)
++	}
++	tr := &quic.Transport{Conn: pc}
++	sni := DeriveAutoSNI(networkName)
++	cert := generateEphemeralTestCert(t, sni)
++	tlsCfg := &mtls.Config{
++		Certificates: []mtls.Certificate{cert},
++		NextProtos:   []string{"h3"},
++		MinVersion:   mtls.VersionTLS13,
++		MaxVersion:   mtls.VersionTLS13,
++	}
++	qcfg := &quic.Config{
++		EnableDatagrams:       true,
++		MaxIncomingStreams:    32,
++		MaxIncomingUniStreams: 64,
++		MaxIdleTimeout:        15 * time.Second,
++	}
++	ln, err := tr.Listen(tlsCfg, qcfg)
++	if err != nil {
++		_ = pc.Close()
++		t.Fatalf("tr.Listen: %v", err)
++	}
++	t.Cleanup(func() {
++		_ = ln.Close()
++		_ = tr.Close()
++		_ = pc.Close()
++	})
++
++	authKey := deriveDomainScopedKey("easytier-quic-hy2-auth-v2:", networkName, networkSecret)
++	go func() {
++		for {
++			conn, err := ln.Accept(context.Background())
++			if err != nil {
++				return
++			}
++			go func(qc *quic.Conn) {
++				defer qc.CloseWithError(0x0100, "")
++				ctx, cancel := context.WithTimeout(qc.Context(), 5*time.Second)
++				defer cancel()
++
++				tlsState := qc.ConnectionState().TLS
++				ekm, err := tlsState.ExportKeyingMaterial(quicHy2EKMLabel, nil, 32)
++				if err != nil {
++					return
++				}
++
++				// Server opens unidirectional H3 Control Stream (`0x00 || SETTINGS`).
++				srvCtrl, err := qc.OpenUniStreamSync(ctx)
++				if err != nil {
++					return
++				}
++				_, _ = srvCtrl.Write(h3ControlSettings[:])
++
++				// Drain client unidirectional H3 Control Stream.
++				go func() {
++					uni, err := qc.AcceptUniStream(qc.Context())
++					if err != nil {
++						return
++					}
++					var hdr [8]byte
++					if _, err := io.ReadFull(uni, hdr[:]); err == nil && hdr == h3ControlSettings {
++						if stats != nil {
++							stats.gotCtrlStream.Store(true)
++						}
++					}
++				}()
++
++				s0, err := qc.AcceptStream(ctx)
++				if err != nil {
++					return
++				}
++				var preface [quicHy2AuthFixedLen]byte
++				if _, err := io.ReadFull(s0, preface[:]); err != nil {
++					return
++				}
++				if [4]byte(preface[:4]) != quicHy2PrefaceHeader {
++					return
++				}
++				var clientNonce [16]byte
++				copy(clientNonce[:], preface[4:20])
++				clientTag := preface[20:52]
++				clientRxBps := binary.BigEndian.Uint64(preface[52:60])
++
++				expectedClient := computeAuthHMAC(authKey, []byte("client"), ekm, clientNonce[:])
++				if !hmac.Equal(clientTag, expectedClient[:]) {
++					// Emit RFC 9114 HTTP/3 404 decoy response on Stream 0!
++					decoy := []byte{
++						0x01, 0x04, 0x00, 0x00, 0xdb, 0xf4,
++						0x00, 0x13,
++						'4', '0', '4', ' ', 'p', 'a', 'g', 'e', ' ', 'n', 'o', 't', ' ', 'f', 'o', 'u', 'n', 'd', '\n',
++					}
++					_, _ = s0.Write(decoy)
++					_ = s0.Close()
++					time.Sleep(50 * time.Millisecond)
++					return
++				}
++				if err := consumeH3GreaseFrame(s0); err != nil {
++					return
++				}
++
++				if stats != nil {
++					stats.accepted.Add(1)
++					stats.lastClientRx.Store(clientRxBps)
++				}
++
++				var serverNonce [16]byte
++				_, _ = io.ReadFull(rand.Reader, serverNonce[:])
++				serverMAC := computeAuthHMAC(authKey, []byte("server"), ekm, clientNonce[:], serverNonce[:])
++
++				// Test 2-byte varint GREASE frame (length 72 >= 64) from server to client!
++				reply := make([]byte, quicHy2AuthFixedLen+3+72)
++				copy(reply[:4], quicHy2PrefaceHeader[:])
++				copy(reply[4:20], serverNonce[:])
++				copy(reply[20:52], serverMAC[:])
++				binary.BigEndian.PutUint64(reply[52:60], uint64(serverRxMbps)*bytesPerMegabit)
++				reply[60] = h3GreaseFrameType
++				binary.BigEndian.PutUint16(reply[61:63], 0x4000|72)
++				if _, err := s0.Write(reply); err != nil {
++					return
++				}
++
++				// Also push one server-initiated unidirectional L4Mux shard (`0x4d`) frame
++				// and one QUIC Datagram back to the client!
++				uniShard, err := qc.OpenUniStreamSync(qc.Context())
++				if err == nil {
++					_, _ = uniShard.Write([]byte{etL4MuxStreamMagic})
++					_, _ = uniShard.Write(makeEasyTierTestFrame(22, []byte("from-uni-l4mux")))
++				}
++
++				// Handle incoming datagrams -> reply via QUIC datagram.
++				go func() {
++					for {
++						dgram, err := qc.ReceiveDatagram(qc.Context())
++						if err != nil {
++							return
++						}
++						if len(dgram) < peerManagerHeaderSize {
++							continue
++						}
++						if stats != nil {
++							stats.gotDatagramPkt.Add(1)
++						}
++						respFrame := makeEasyTierTestFrame(dgram[8], append(dgram[peerManagerHeaderSize:], []byte("-dgram-ok")...))
++						_ = qc.SendDatagram(respFrame[tcpTunnelHeaderSize:])
++					}
++				}()
++
++				// Handle incoming Stream 0 frames -> reply on Stream 0.
++				for {
++					pktType, payload, err := readEasyTierTestFrame(s0)
++					if err != nil {
++						return
++					}
++					if stats != nil {
++						stats.gotStream0Pkt.Add(1)
++					}
++					resp := makeEasyTierTestFrame(pktType, append(payload, []byte("-s0-ok")...))
++					if _, err := s0.Write(resp); err != nil {
++						return
++					}
++				}
++			}(conn)
++		}
++	}()
++
++	return rawUDP.LocalAddr().(*net.UDPAddr)
++}
++
++func TestDeriveAutoSNIAndPrecedence(t *testing.T) {
++	sniAlpha := DeriveAutoSNI("mesh-alpha")
++	sniBeta := DeriveAutoSNI("mesh-beta")
++	if sniAlpha == sniBeta {
++		t.Fatalf("auto-SNI must differ across network names: %s", sniAlpha)
++	}
++	if !strings.HasPrefix(sniAlpha, "edge-") || !strings.HasSuffix(sniAlpha, ".com") {
++		t.Fatalf("unexpected auto-SNI format: %s", sniAlpha)
++	}
++
++	autoCorp := DeriveAutoSNI("corp-mesh")
++	cases := []struct {
++		querySNI string
++		host     string
++		want     string
++	}{
++		{"cdn.example.org", "198.51.100.10", "cdn.example.org"},
++		{"", "edge.example.com", "edge.example.com"},
++		{"", "198.51.100.10", autoCorp},
++		{"", "2001:db8::1", autoCorp},
++		{"", "localhost", autoCorp},
++		{"", "printer.local", autoCorp},
++	}
++	for _, tc := range cases {
++		if got := ResolveClientSNI(tc.querySNI, tc.host, "corp-mesh"); got != tc.want {
++			t.Fatalf("ResolveClientSNI(%q, %q) = %q, want %q", tc.querySNI, tc.host, got, tc.want)
++		}
++	}
++}
++
++func TestParseTransportPriorityPresetsAndCSV(t *testing.T) {
++	for _, def := range []string{"", "auto", "stealth-fallback", "fallback"} {
++		p, err := ParseTransportPriority(def)
++		if err != nil {
++			t.Fatalf("ParseTransportPriority(%q): %v", def, err)
++		}
++		if p.Posture != PostureStealthFallback || p.OrderedRanks[0] != SchemeQUICHy2 || p.OrderedRanks[1] != SchemeTLSStealth || p.OrderedRanks[2] != "tcp" {
++			t.Fatalf("unexpected default auto priority for %q: %+v", def, p)
++		}
++	}
++
++	sf, err := ParseTransportPriority("stealth-first")
++	if err != nil {
++		t.Fatalf("stealth-first: %v", err)
++	}
++	if sf.Posture != PostureStealthFirst || sf.allowsScheme("tcp") || sf.allowsScheme("udp") {
++		t.Fatalf("stealth-first must block vanilla tcp/udp: %+v", sf)
++	}
++
++	cf, err := ParseTransportPriority("compatibility-first")
++	if err != nil {
++		t.Fatalf("compatibility-first: %v", err)
++	}
++	if cf.Posture != PostureCompatibility || cf.OrderedRanks[0] != "tcp" {
++		t.Fatalf("compatibility-first must rank tcp first: %+v", cf)
++	}
++
++	csv, err := ParseTransportPriority("hy2, stealth-tls, tcp")
++	if err != nil {
++		t.Fatalf("csv aliases: %v", err)
++	}
++	if len(csv.OrderedRanks) != 3 || csv.OrderedRanks[0] != SchemeQUICHy2 || csv.OrderedRanks[1] != SchemeTLSStealth || csv.OrderedRanks[2] != "tcp" {
++		t.Fatalf("unexpected csv ranks: %+v", csv.OrderedRanks)
++	}
++
++	if _, err := ParseTransportPriority("wan:quic-hy2,tcp;lan:udp"); err == nil {
++		t.Fatal("expected deprecated scoped syntax to fail fast")
++	}
++	if _, err := ParseTransportPriority("quic-hy2,unknown-scheme"); err == nil {
++		t.Fatal("expected unknown scheme to fail fast")
++	}
++}
++
++func TestTLSStealthWireRoundTripAndWrongSecretRejection(t *testing.T) {
++	var accepted atomic.Int32
++	srvAddr := startMockTLSStealthServer(t, "127.0.0.1:0", "stealth-net", "top-secret", &accepted)
++
++	cfg := Config{
++		NetworkName:   "stealth-net",
++		NetworkSecret: "top-secret",
++		Peers:         []string{"stealth-tls://" + srvAddr.String() + "?alpn=h2"},
++	}
++	tomlText, reg, err := cfg.RenderTOMLWithStealth()
++	if err != nil {
++		t.Fatalf("RenderTOMLWithStealth: %v", err)
++	}
++	if !strings.Contains(tomlText, `uri = "tcp://198.18.254.1:1"`) {
++		t.Fatalf("expected virtual sentinel URI in TOML:\n%s", tomlText)
++	}
++
++	sf := SocketFactory{Dialer: dialer.NewDialer(), Stealth: reg}
++	sentinelTCP := &net.TCPAddr{IP: net.IPv4(198, 18, 254, 1), Port: 1}
++	conn, err := sf.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP})
++	if err != nil {
++		t.Fatalf("ConnectTCP tls-stealth: %v", err)
++	}
++	defer conn.Close()
++
++	if _, err := conn.Write(makeEasyTierTestFrame(etPacketTypeData, []byte("hello"))); err != nil {
++		t.Fatalf("Write: %v", err)
++	}
++	pktType, payload, err := readEasyTierTestFrame(conn)
++	if err != nil {
++		t.Fatalf("Read: %v", err)
++	}
++	if pktType != etPacketTypeData || string(payload) != "hello-tls-ok" {
++		t.Fatalf("unexpected tls-stealth echo: type=%d payload=%q", pktType, string(payload))
++	}
++
++	// Wrong secret must be rejected when server returns HTTP 404 decoy.
++	badCfg := Config{
++		NetworkName:   "stealth-net",
++		NetworkSecret: "wrong-secret",
++		Peers:         []string{"tls-stealth://" + srvAddr.String()},
++	}
++	_, badReg, err := badCfg.RenderTOMLWithStealth()
++	if err != nil {
++		t.Fatalf("badCfg RenderTOMLWithStealth: %v", err)
++	}
++	badSF := SocketFactory{Dialer: dialer.NewDialer(), Stealth: badReg}
++	if badConn, err := badSF.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP}); err == nil {
++		_ = badConn.Close()
++		t.Fatal("expected wrong secret tls-stealth handshake to fail")
++	}
++}
++
++func TestQUICHy2H3AndSalamanderWireRoundTrip(t *testing.T) {
++	for _, salamander := range []bool{false, true} {
++		name := "h3"
++		query := "?rx_mbps=200&tx_mbps=100"
++		if salamander {
++			name = "salamander"
++			query = "?stealth=salamander&rx_mbps=160&tx_mbps=80"
++		}
++		t.Run(name, func(t *testing.T) {
++			var stats quicServerStats
++			srvAddr := startMockQUICHy2Server(t, "127.0.0.1:0", "hy2-mesh", "hy2-secret", salamander, 120, &stats)
++
++			cfg := Config{
++				NetworkName:   "hy2-mesh",
++				NetworkSecret: "hy2-secret",
++				Peers:         []string{"quic-hy2://" + srvAddr.String() + query},
++			}
++			_, reg, err := cfg.RenderTOMLWithStealth()
++			if err != nil {
++				t.Fatalf("RenderTOMLWithStealth: %v", err)
++			}
++
++			sf := SocketFactory{Dialer: dialer.NewDialer(), Stealth: reg}
++			sentinelTCP := &net.TCPAddr{IP: net.IPv4(198, 18, 254, 1), Port: 1}
++			conn, err := sf.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP})
++			if err != nil {
++				t.Fatalf("ConnectTCP quic-hy2 (%s): %v", name, err)
++			}
++			defer conn.Close()
++
++			// 1. Read the server-pushed unidirectional L4Mux shard (`0x4d`) frame.
++			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++			gotUni := false
++			gotDgram := false
++			gotS0 := false
++
++			// Send a lossy Data frame (pktType=1 -> QUIC Datagram) and a control HandShake frame (pktType=2 -> Stream 0).
++			if _, err := conn.Write(makeEasyTierTestFrame(etPacketTypeData, []byte("fast-udp"))); err != nil {
++				t.Fatalf("Write Data: %v", err)
++			}
++			if _, err := conn.Write(makeEasyTierTestFrame(2, []byte("reliable-ctrl"))); err != nil {
++				t.Fatalf("Write HandShake: %v", err)
++			}
++
++			for i := 0; i < 3; i++ {
++				pktType, payload, err := readEasyTierTestFrame(conn)
++				if err != nil {
++					t.Fatalf("read frame %d: %v", i, err)
++				}
++				switch string(payload) {
++				case "from-uni-l4mux":
++					if pktType != 22 {
++						t.Fatalf("unexpected uni pktType %d", pktType)
++					}
++					gotUni = true
++				case "fast-udp-dgram-ok":
++					gotDgram = true
++				case "reliable-ctrl-s0-ok":
++					gotS0 = true
++				default:
++					t.Fatalf("unexpected payload %q (type %d)", string(payload), pktType)
++				}
++			}
++			if !gotUni || !gotDgram || !gotS0 {
++				t.Fatalf("missing expected multiplexed channels: uni=%v dgram=%v s0=%v", gotUni, gotDgram, gotS0)
++			}
++			if stats.gotDatagramPkt.Load() < 1 || stats.gotStream0Pkt.Load() < 1 {
++				t.Fatalf("server expected >=1 datagram and >=1 stream0 frame: dgram=%d s0=%d",
++					stats.gotDatagramPkt.Load(), stats.gotStream0Pkt.Load())
++			}
++			wantRx := uint64(200) * bytesPerMegabit
++			if salamander {
++				wantRx = uint64(160) * bytesPerMegabit
++			}
++			if stats.lastClientRx.Load() != wantRx {
++				t.Fatalf("negotiated client rx_bps = %d, want %d", stats.lastClientRx.Load(), wantRx)
++			}
++
++			// Wrong secret must fail against HTTP/3 404 decoy.
++			badCfg := Config{
++				NetworkName:   "hy2-mesh",
++				NetworkSecret: "wrong",
++				Peers:         []string{"hy2://" + srvAddr.String() + query},
++			}
++			_, badReg, err := badCfg.RenderTOMLWithStealth()
++			if err != nil {
++				t.Fatalf("badCfg: %v", err)
++			}
++			badSF := SocketFactory{Dialer: dialer.NewDialer(), Stealth: badReg}
++			badCtx, badCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
++			defer badCancel()
++			if badConn, err := badSF.ConnectTCP(badCtx, platform.TCPConnectOptions{RemoteAddr: sentinelTCP}); err == nil {
++				_ = badConn.Close()
++				t.Fatal("expected wrong secret quic-hy2 handshake to fail")
++			}
++		})
++	}
++}
++
++func allocateFreePortPair(t *testing.T) (basePort int, stealthPort int) {
++	t.Helper()
++	for attempt := 0; attempt < 32; attempt++ {
++		ln, err := net.Listen("tcp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatalf("Listen: %v", err)
++		}
++		base := ln.Addr().(*net.TCPAddr).Port
++		_ = ln.Close()
++		if base+4 > 65000 {
++			continue
++		}
++		stealth := base + 4
++		lnStealthTCP, err1 := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(stealth)))
++		if err1 != nil {
++			continue
++		}
++		_ = lnStealthTCP.Close()
++		udpStealth, err2 := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", itoa(stealth)))
++		if err2 != nil {
++			continue
++		}
++		_ = udpStealth.Close()
++		return base, stealth
++	}
++	t.Fatal("unable to find free (P, P+4) port pair")
++	return 0, 0
++}
++
++func itoa(n int) string {
++	return netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(n)).String()[8:]
++}
++
++func TestZeroConfigAutoPriorityHappyEyeballsAndFallback(t *testing.T) {
++	const netName = "auto-mesh"
++	const netSecret = "auto-secret"
++	sentinelTCP := &net.TCPAddr{IP: net.IPv4(198, 18, 254, 1), Port: 1}
++
++	t.Run("prefers quic-hy2 on port+4 with zero extra config", func(t *testing.T) {
++		basePort, stealthPort := allocateFreePortPair(t)
++		var hy2Stats quicServerStats
++		startMockQUICHy2Server(t, net.JoinHostPort("127.0.0.1", itoa(stealthPort)), netName, netSecret, false, 0, &hy2Stats)
++
++		var vanillaHits atomic.Int32
++		vanillaLn, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(basePort)))
++		if err != nil {
++			t.Fatalf("vanilla listen: %v", err)
++		}
++		defer vanillaLn.Close()
++		go func() {
++			for {
++				c, err := vanillaLn.Accept()
++				if err != nil {
++					return
++				}
++				vanillaHits.Add(1)
++				_ = c.Close()
++			}
++		}()
++
++		cfg := Config{
++			NetworkName:   netName,
++			NetworkSecret: netSecret,
++			Peers:         []string{"tcp://127.0.0.1:" + itoa(basePort)},
++		}
++		_, reg, err := cfg.RenderTOMLWithStealth()
++		if err != nil {
++			t.Fatalf("RenderTOMLWithStealth: %v", err)
++		}
++		sf := SocketFactory{Dialer: dialer.NewDialer(), Stealth: reg}
++		conn, err := sf.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP})
++		if err != nil {
++			t.Fatalf("ConnectTCP: %v", err)
++		}
++		defer conn.Close()
++
++		if hy2Stats.accepted.Load() != 1 {
++			t.Fatalf("expected quic-hy2 to win, accepted=%d", hy2Stats.accepted.Load())
++		}
++		if vanillaHits.Load() != 0 {
++			t.Fatalf("vanilla :11010 port must not be touched when quic-hy2 succeeds, hits=%d", vanillaHits.Load())
++		}
++	})
++
++	t.Run("falls back via 400ms Happy-Eyeballs to tls-stealth when UDP is blackholed", func(t *testing.T) {
++		basePort, stealthPort := allocateFreePortPair(t)
++		// Blackhole UDP on stealthPort by binding a silent UDP socket that never replies.
++		blackholeUDP, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", itoa(stealthPort)))
++		if err != nil {
++			t.Fatalf("blackhole UDP: %v", err)
++		}
++		defer blackholeUDP.Close()
++
++		var tlsAccepted atomic.Int32
++		startMockTLSStealthServer(t, net.JoinHostPort("127.0.0.1", itoa(stealthPort)), netName, netSecret, &tlsAccepted)
++
++		var vanillaHits atomic.Int32
++		vanillaLn, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(basePort)))
++		if err != nil {
++			t.Fatalf("vanilla listen: %v", err)
++		}
++		defer vanillaLn.Close()
++		go func() {
++			for {
++				c, err := vanillaLn.Accept()
++				if err != nil {
++					return
++				}
++				vanillaHits.Add(1)
++				_ = c.Close()
++			}
++		}()
++
++		cfg := Config{
++			NetworkName:   netName,
++			NetworkSecret: netSecret,
++			Peers:         []string{"tcp://127.0.0.1:" + itoa(basePort)},
++		}
++		_, reg, err := cfg.RenderTOMLWithStealth()
++		if err != nil {
++			t.Fatalf("RenderTOMLWithStealth: %v", err)
++		}
++		sf := SocketFactory{Dialer: dialer.NewDialer(), Stealth: reg}
++		started := time.Now()
++		conn, err := sf.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP})
++		if err != nil {
++			t.Fatalf("ConnectTCP fallback to tls-stealth: %v", err)
++		}
++		defer conn.Close()
++		elapsed := time.Since(started)
++
++		if tlsAccepted.Load() != 1 {
++			t.Fatalf("expected tls-stealth to win, accepted=%d", tlsAccepted.Load())
++		}
++		if vanillaHits.Load() != 0 {
++			t.Fatalf("vanilla port must not be touched when tls-stealth succeeds, hits=%d", vanillaHits.Load())
++		}
++		if elapsed > 1100*time.Millisecond {
++			t.Fatalf("Happy-Eyeballs tls-stealth fallback took too long: %s", elapsed)
++		}
++	})
++
++	t.Run("falls back to vanilla tcp on official node and blocks vanilla in stealth-first", func(t *testing.T) {
++		basePort, _ := allocateFreePortPair(t)
++		var vanillaHits atomic.Int32
++		vanillaLn, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(basePort)))
++		if err != nil {
++			t.Fatalf("vanilla listen: %v", err)
++		}
++		defer vanillaLn.Close()
++		go func() {
++			for {
++				c, err := vanillaLn.Accept()
++				if err != nil {
++					return
++				}
++				vanillaHits.Add(1)
++				_, _ = c.Write([]byte("vanilla-ready"))
++				_ = c.Close()
++			}
++		}()
++
++		// 1. Default auto falls back to vanilla tcp://127.0.0.1:basePort.
++		autoCfg := Config{
++			NetworkName:   netName,
++			NetworkSecret: netSecret,
++			Peers:         []string{"tcp://127.0.0.1:" + itoa(basePort)},
++		}
++		_, autoReg, err := autoCfg.RenderTOMLWithStealth()
++		if err != nil {
++			t.Fatalf("autoCfg: %v", err)
++		}
++		autoSF := SocketFactory{Dialer: dialer.NewDialer(), Stealth: autoReg}
++		conn, err := autoSF.ConnectTCP(context.Background(), platform.TCPConnectOptions{RemoteAddr: sentinelTCP})
++		if err != nil {
++			t.Fatalf("expected auto fallback to vanilla tcp, got: %v", err)
++		}
++		var buf [13]byte
++		if _, err := io.ReadFull(conn, buf[:]); err != nil || string(buf[:]) != "vanilla-ready" {
++			t.Fatalf("unexpected vanilla read: %q (%v)", string(buf[:]), err)
++		}
++		_ = conn.Close()
++
++		// 2. stealth-first must NEVER touch vanilla basePort even when stealthPort is closed.
++		vanillaHits.Store(0)
++		strictCfg := Config{
++			NetworkName:       netName,
++			NetworkSecret:     netSecret,
++			TransportPriority: "stealth-first",
++			Peers:             []string{"tcp://127.0.0.1:" + itoa(basePort)},
++		}
++		_, strictReg, err := strictCfg.RenderTOMLWithStealth()
++		if err != nil {
++			t.Fatalf("strictCfg: %v", err)
++		}
++		strictSF := SocketFactory{Dialer: dialer.NewDialer(), Stealth: strictReg}
++		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
++		defer cancel()
++		if c, err := strictSF.ConnectTCP(ctx, platform.TCPConnectOptions{RemoteAddr: sentinelTCP}); err == nil {
++			_ = c.Close()
++			t.Fatal("expected stealth-first to fail when stealth ports are closed")
++		} else if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "failed") && !strings.Contains(err.Error(), "timed out") {
++			t.Fatalf("unexpected error from stealth-first: %v", err)
++		}
++		if vanillaHits.Load() != 0 {
++			t.Fatalf("stealth-first leaked connection to vanilla port! hits=%d", vanillaHits.Load())
++		}
++	})
++}
+diff --git a/core/Clash.Meta/component/easytier/toml.go b/core/Clash.Meta/component/easytier/toml.go
+index 469eb20..12dd743 100644
+--- a/core/Clash.Meta/component/easytier/toml.go
++++ b/core/Clash.Meta/component/easytier/toml.go
+@@ -48,6 +48,8 @@ type Config struct {
+ 	DisableRelayData      *bool
+ 	DisableRelayKCP       *bool
+ 	RelayNetworkWhitelist *string
++
++	TransportPriority string
+ }
+ 
+ // Peer is one EasyTier [[peer]] table after URI query parameters are extracted.
+@@ -80,9 +82,15 @@ func (c Config) ValidateStructured() error {
+ 	if len(c.Peers) == 0 && len(c.listeners()) == 0 {
+ 		return fmt.Errorf("easytier: peers is required when listeners are empty; implicit public.easytier.top is disabled")
+ 	}
++	if _, err := ParseTransportPriority(c.TransportPriority); err != nil {
++		return err
++	}
+ 	if _, err := c.parsedPeers(); err != nil {
+ 		return err
+ 	}
++	if _, _, err := c.planStealthPeers(); err != nil {
++		return err
++	}
+ 	if c.LocalPublicKey != "" && c.LocalPrivateKey == "" {
+ 		return fmt.Errorf("easytier: local-public-key requires local-private-key")
+ 	}
+@@ -170,11 +178,58 @@ func (c Config) secureModeEnabled() bool {
+ 	return c.hasSecureModeMaterial()
+ }
+ 
++func (c Config) planStealthPeers() ([]Peer, *StealthRegistry, error) {
++	priority, err := ParseTransportPriority(c.TransportPriority)
++	if err != nil {
++		return nil, nil, err
++	}
++	parsed, err := c.parsedPeers()
++	if err != nil {
++		return nil, nil, err
++	}
++	reg := newStealthRegistry()
++	rewritten := make([]Peer, 0, len(parsed))
++	for i, peer := range parsed {
++		planned, err := planPeerForStealth(peer, priority, c.NetworkName, c.NetworkSecret, reg)
++		if err != nil {
++			return nil, nil, fmt.Errorf("easytier: peers[%d]: %w", i, err)
++		}
++		rewritten = append(rewritten, planned)
++	}
++	return rewritten, reg, nil
++}
++
+ // RenderTOML converts structured fields to EasyTier TOML.
+ func (c Config) RenderTOML() (string, error) {
+ 	if err := c.ValidateStructured(); err != nil {
+ 		return "", err
+ 	}
++	peers, err := c.parsedPeers()
++	if err != nil {
++		return "", err
++	}
++	return c.renderTOMLPeers(peers)
++}
++
++// RenderTOMLWithStealth validates structured fields, plans lovitus/easytier stealth
++// and fallback peer dials into a process-local StealthRegistry, and renders TOML
++// whose intercepted [[peer]] URIs point to virtual non-routable sentinels.
++func (c Config) RenderTOMLWithStealth() (string, *StealthRegistry, error) {
++	if err := c.ValidateStructured(); err != nil {
++		return "", nil, err
++	}
++	peers, reg, err := c.planStealthPeers()
++	if err != nil {
++		return "", nil, err
++	}
++	tomlText, err := c.renderTOMLPeers(peers)
++	if err != nil {
++		return "", nil, err
++	}
++	return tomlText, reg, nil
++}
++
++func (c Config) renderTOMLPeers(peers []Peer) (string, error) {
+ 	var encoded strings.Builder
+ 	if c.InstanceName != "" {
+ 		writeTOMLStringField(&encoded, "instance_name", c.InstanceName)
+@@ -200,11 +255,6 @@ func (c Config) RenderTOML() (string, error) {
+ 	writeTOMLStringField(&encoded, "network_name", c.NetworkName)
+ 	writeTOMLStringField(&encoded, "network_secret", c.NetworkSecret)
+ 
+-	peers, err := c.parsedPeers()
+-	if err != nil {
+-		return "", err
+-	}
+-
+ 	if c.secureModeEnabled() {
+ 		encoded.WriteString("\n[secure_mode]\n")
+ 		writeTOMLBoolField(&encoded, "enabled", true)
+diff --git a/lib/pages/editor.dart b/lib/pages/editor.dart
+index f96d3ae..50300af 100644
+--- a/lib/pages/editor.dart
++++ b/lib/pages/editor.dart
+@@ -31,6 +31,7 @@ typedef EditorReferenceEditCallback = void Function(
+   String snippet, {
+   bool replaceAll,
+   String? topLevelKey,
++  bool appendListItems,
+ });
+ 
+ typedef EditorReferenceBuilder = Widget Function(
+@@ -461,6 +462,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+     String snippet, {
+     bool replaceAll = false,
+     String? topLevelKey,
++    bool appendListItems = false,
+   }) {
+     if (_isLoading || widget.readOnly || widget.simple) return;
+     final controller = _controller;
+@@ -482,10 +484,33 @@ class _EditorPageState extends ConsumerState<EditorPage> {
+     final current = controller.text;
+     if (topLevelKey != null && topLevelKey.isNotEmpty) {
+       final pattern = RegExp(
+-        '^${RegExp.escape(topLevelKey)}\\s*:',
++        '^${RegExp.escape(topLevelKey)}\\s*:[^\\n]*',
+         multiLine: true,
+       );
+       if (pattern.firstMatch(current) case final match?) {
++        if (appendListItems) {
++          final nlIdx = snippet.indexOf('\n');
++          final listLines = nlIdx >= 0
++              ? snippet.substring(nlIdx + 1).trimRight()
++              : '';
++          if (listLines.isNotEmpty) {
++            final insertAt = match.end;
++            final updated =
++                '${current.substring(0, insertAt)}\n$listLines${current.substring(insertAt)}';
++            controller.replaceText(updated);
++            controller.selection = TextSelection.collapsed(
++              offset: insertAt + 1,
++            );
++            _syncReferenceContent(force: true);
++            if (widget.onFieldInsertedMessage != null) {
++              globalState.showNotifier(
++                widget.onFieldInsertedMessage!(topLevelKey),
++              );
++            }
++            setState(() {});
++            return;
++          }
++        }
+         controller.selection = TextSelection.collapsed(offset: match.start);
+         if (_mobileReferenceTab != 0) {
+           setState(() => _mobileReferenceTab = 0);
+diff --git a/lib/views/profiles/node_reference_view.dart b/lib/views/profiles/node_reference_view.dart
+index 202082c..e1e72fe 100644
+--- a/lib/views/profiles/node_reference_view.dart
++++ b/lib/views/profiles/node_reference_view.dart
+@@ -14,6 +14,7 @@ typedef NodeReferenceApplyCallback = void Function(
+   String snippet, {
+   bool replaceAll,
+   String? topLevelKey,
++  bool appendListItems,
+ });
+ 
+ class NodeConfigReferenceView extends StatefulWidget {
+@@ -640,7 +641,8 @@ class _NodeConfigReferenceViewState extends State<NodeConfigReferenceView> {
+                 onPressed: () => widget.onApplyEdit(
+                   snippet,
+                   replaceAll: false,
+-                  topLevelKey: field.key,
++                  topLevelKey: field.yamlKey,
++                  appendListItems: field.targetKey != null,
+                 ),
+                 icon: const AppIcon(Icons.add, size: 18),
+               ),
+diff --git a/lib/views/profiles/node_templates_data.dart b/lib/views/profiles/node_templates_data.dart
+index 3d17765..a72a1c7 100644
+--- a/lib/views/profiles/node_templates_data.dart
++++ b/lib/views/profiles/node_templates_data.dart
+@@ -110,6 +110,7 @@ class NodePresetSpec {
+ 
+ class NodeFieldSpec {
+   final String key;
++  final String? targetKey;
+   final NodeReferenceCategory category;
+   final String typeHint;
+   final bool required;
+@@ -120,6 +121,7 @@ class NodeFieldSpec {
+ 
+   const NodeFieldSpec({
+     required this.key,
++    this.targetKey,
+     required this.category,
+     required this.typeHint,
+     required this.descZh,
+@@ -129,6 +131,7 @@ class NodeFieldSpec {
+     this.snippet,
+   });
+ 
++  String get yamlKey => targetKey ?? key;
+   String description(bool zh) => zh ? descZh : descEn;
+ }
+ 
+@@ -668,7 +671,7 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+             'network-secret: "replace-with-secret"\n'
+             '# 自动分配虚拟 IPv4 地址（如需固定地址请改设 ipv4）\n'
+             'dhcp: true\n'
+-            '# 入口节点地址，可替换为自建服务器（tcp:// 或 udp://）\n'
++            '# 入口节点地址（lovitus 专有默认 auto：对端支持时自动优先握手 quic-hy2 -> tls-stealth -> 兼容 tcp，也可直接填 quic-hy2:// 或 tls-stealth://）\n'
+             'peers:\n'
+             '  - tcp://public.easytier.top:11010\n'
+             'udp: true\n'
+@@ -681,7 +684,7 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+             'network-secret: "replace-with-secret"\n'
+             '# Auto-assign virtual IPv4 (or set ipv4 manually)\n'
+             'dhcp: true\n'
+-            '# Entry peer URI; replace with your own server if self-hosted\n'
++            '# Entry peer URI (lovitus fork defaults to auto: negotiates quic-hy2 -> tls-stealth -> compatible tcp automatically, or use quic-hy2:// / tls-stealth://)\n'
+             'peers:\n'
+             '  - tcp://public.easytier.top:11010\n'
+             'udp: true\n',
+@@ -773,14 +776,67 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+           'relay-network-whitelist: ""\n'
+           'udp: true\n',
+     ),
++    NodePresetSpec(
++      id: 'et-lovitus-stealth',
++      titleZh: '[lovitus 专有] 隐蔽传输客户端（quic-hy2 / tls-stealth）',
++      titleEn: '[lovitus Fork] Stealth Transport Client (quic-hy2 / tls-stealth)',
++      summaryZh:
++          'lovitus/easytier 专有：默认 auto 自动按 quic-hy2 -> tls-stealth -> 兼容协议握手，亦支持 -p 显式混淆参数与纯隐蔽锁定',
++      summaryEn:
++          'lovitus/easytier exclusive: defaults to auto (quic-hy2 -> tls-stealth -> compatible fallback), with explicit -p stealth query params',
++      buildContent: ({required hostname, required zh}) => zh
++          ? 'name: EasyTier-Stealth\n'
++                'type: easytier\n'
++                'hostname: $hostname\n'
++                'network-name: "my-mesh"\n'
++                'network-secret: "replace-with-secret"\n'
++                'dhcp: true\n'
++                'no-listener: true\n'
++                '# [lovitus/easytier 专有] 省略时默认即为 auto（quic-hy2 :端口+4 -> 400ms tls-stealth :端口+4 -> 兼容原版 :端口）\n'
++                '# 若对端仅开放 11014/443 纯隐蔽入口且禁止回退原版明文协议，可改为 stealth-first\n'
++                'transport-priority: auto\n'
++                'peers:\n'
++                '  # 方式 1（零配置自动升级）：只写常规 tcp://host:11010，默认 auto 会自动优先握手 :11014 的 quic-hy2 / tls-stealth\n'
++                '  # - "tcp://peer.example.com:11010"\n'
++                '  # 方式 2（lovitus 专有 -p 参数）：显式指定 quic-hy2://（兼容简写 hy2://）及可选 Salamander 全包混淆 / 弱网分片 / 带宽参数\n'
++                '  - "quic-hy2://peer.example.com:11014?stealth=salamander&profile=hybrid-stream&rx_mbps=200"\n'
++                '  # 方式 3（lovitus 专有 -p 参数）：UDP 受限环境显式指定 tls-stealth://（兼容简写 stealth-tls://）及可选 SNI / ALPN\n'
++                '  - "tls-stealth://peer.example.com:11014?sni=edge.example.com&alpn=h2"\n'
++                'disable-relay-data: true\n'
++                'disable-relay-kcp: true\n'
++                'relay-network-whitelist: ""\n'
++                'udp: true\n'
++          : 'name: EasyTier-Stealth\n'
++                'type: easytier\n'
++                'hostname: $hostname\n'
++                'network-name: "my-mesh"\n'
++                'network-secret: "replace-with-secret"\n'
++                'dhcp: true\n'
++                'no-listener: true\n'
++                '# [lovitus/easytier exclusive] Defaults to auto when omitted (quic-hy2 :port+4 -> 400ms tls-stealth :port+4 -> compatible :port)\n'
++                '# Set to stealth-first to strictly forbid unmasked vanilla fallback\n'
++                'transport-priority: auto\n'
++                'peers:\n'
++                '  # Option 1 (zero-config upgrade): a plain tcp://host:11010 peer automatically negotiates :11014 quic-hy2 / tls-stealth first under auto\n'
++                '  # - "tcp://peer.example.com:11010"\n'
++                '  # Option 2 (lovitus exclusive -p URI): explicit quic-hy2:// (alias hy2://) with optional Salamander / hybrid-stream / rx_mbps\n'
++                '  - "quic-hy2://peer.example.com:11014?stealth=salamander&profile=hybrid-stream&rx_mbps=200"\n'
++                '  # Option 3 (lovitus exclusive -p URI): explicit tls-stealth:// (alias stealth-tls://) for UDP-blocked networks\n'
++                '  - "tls-stealth://peer.example.com:11014?sni=edge.example.com&alpn=h2"\n'
++                'disable-relay-data: true\n'
++                'disable-relay-kcp: true\n'
++                'relay-network-whitelist: ""\n'
++                'udp: true\n',
++    ),
+     NodePresetSpec(
+       id: 'et-full-ref',
+       isExhaustive: true,
+       titleZh: 'EasyTier 全字段详尽自包含参考模板（仅标准版）',
+       titleEn: 'EasyTier Full Self-Contained Reference (Standard Only)',
+-      summaryZh: '开箱可解析，完整涵盖对端/监听互斥约束、X25519 安全握手、原生中继控制与子网路由全部参数',
++      summaryZh:
++          '开箱可解析，完整涵盖 lovitus 专有隐蔽传输（transport-priority / quic-hy2 / tls-stealth）、X25519 安全握手、原生中继控制与子网路由全部参数',
+       summaryEn:
+-          'Valid out-of-the-box with all peer/listener rules, X25519 secure handshake, native relay controls, and subnet routing documented inline',
++          'Valid out-of-the-box with lovitus stealth transports (transport-priority / quic-hy2 / tls-stealth), X25519 secure handshake, native relay controls, and subnet routing documented inline',
+       buildContent: ({required hostname, required zh}) => zh
+           ? 'name: EasyTier-Full\n'
+                 'type: easytier # 仅标准版支持\n'
+@@ -794,9 +850,17 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+                 '\n'
+                 '# --- 对端与入站监听（no-listener: true 与 listeners 互斥）---\n'
+                 'no-listener: true\n'
++                '# [lovitus/easytier 专有] 传输优先级：省略时 Bettbox 默认即为 auto（stealth-fallback），\n'
++                '# 对 tcp://host:11010 会自动优先握手 quic-hy2(:11014/UDP) -> 400ms tls-stealth(:11014/TCP) -> 兼容原版 tcp(:11010)；\n'
++                '# 可选 preset: auto | stealth-first（严格仅走隐蔽协议）| speed-first | compatibility-first（原版优先）或逗号列表如 quic-hy2,tls-stealth,tcp\n'
++                '# transport-priority: auto\n'
+                 'peers:\n'
+                 '  - "tcp://peer.example.com:11010"\n'
+                 '  # - "udp://peer.example.com:11010?peer-public-key=D6poTtKIZ7l%2FSmot7l34zpdOdrcBjj8iocTPJnhXDyA%3D"\n'
++                '  # [lovitus/easytier 专有 -p 参数] 显式 quic-hy2://（别名 hy2://，默认端口 11014，自动派生确定性 SNI）：\n'
++                '  # - "quic-hy2://peer.example.com:11014?stealth=salamander&profile=hybrid-stream&rx_mbps=200&tx_mbps=100&sni=edge.example.com"\n'
++                '  # [lovitus/easytier 专有 -p 参数] 显式 tls-stealth://（别名 stealth-tls://，默认端口 11014，不可过终止 TLS 的七层 CDN）：\n'
++                '  # - "tls-stealth://peer.example.com:11014?sni=edge.example.com&alpn=h2"\n'
+                 '# listeners:\n'
+                 '#   - "tcp://0.0.0.0:11010"\n'
+                 '# mapped-listeners:\n'
+@@ -849,9 +913,17 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+                 '\n'
+                 '# --- Peers & Listeners (no-listener: true conflicts with listeners) ---\n'
+                 'no-listener: true\n'
++                '# [lovitus/easytier exclusive] Transport priority: defaults to auto (stealth-fallback) when omitted,\n'
++                '# automatically negotiating quic-hy2(:11014/UDP) -> 400ms tls-stealth(:11014/TCP) -> compatible tcp(:11010);\n'
++                '# presets: auto | stealth-first (strictly stealth only) | speed-first | compatibility-first, or CSV e.g. quic-hy2,tls-stealth,tcp\n'
++                '# transport-priority: auto\n'
+                 'peers:\n'
+                 '  - "tcp://peer.example.com:11010"\n'
+                 '  # - "udp://peer.example.com:11010?peer-public-key=D6poTtKIZ7l%2FSmot7l34zpdOdrcBjj8iocTPJnhXDyA%3D"\n'
++                '  # [lovitus/easytier exclusive -p URI] Explicit quic-hy2:// (alias hy2://, default port 11014, deterministic auto-SNI):\n'
++                '  # - "quic-hy2://peer.example.com:11014?stealth=salamander&profile=hybrid-stream&rx_mbps=200&tx_mbps=100&sni=edge.example.com"\n'
++                '  # [lovitus/easytier exclusive -p URI] Explicit tls-stealth:// (alias stealth-tls://, default port 11014, no L7 TLS-terminating CDN):\n'
++                '  # - "tls-stealth://peer.example.com:11014?sni=edge.example.com&alpn=h2"\n'
+                 '# listeners:\n'
+                 '#   - "tcp://0.0.0.0:11010"\n'
+                 '# mapped-listeners:\n'
+@@ -918,11 +990,45 @@ final NodeProtocolSpec easytierProtocolSpec = NodeProtocolSpec(
+       typeHint: 'list<uri>',
+       required: true,
+       descZh:
+-          '对端 URI 列表（支持 tcp:// 或 udp://，不支持 FakeTCP；未配置监听时必填）。可在末尾追加 ?peer-public-key=<base64>（或 peer_public_key）固定对端公钥。',
++          '对端 URI 列表（支持 tcp://、udp:// 以及下方 lovitus/easytier 专有的 quic-hy2://、tls-stealth://，不支持 FakeTCP；未配置监听时必填）。默认无需额外配置即可自动向 lovitus 对端协商隐蔽协议；可在末尾追加 ?peer-public-key=<base64> 固定对端公钥。',
+       descEn:
+-          'Peer URIs using tcp:// or udp:// (required when listeners are empty; FakeTCP unsupported). Append ?peer-public-key=<base64> to pin a peer.',
++          'Peer URIs using tcp://, udp://, or lovitus/easytier exclusive quic-hy2:// and tls-stealth:// (FakeTCP unsupported). Negotiates stealth transports automatically by default; append ?peer-public-key=<base64> to pin a peer.',
+       snippet: 'peers:\n  - "tcp://peer.example.com:11010"',
+     ),
++    const NodeFieldSpec(
++      key: 'transport-priority',
++      category: NodeReferenceCategory.network,
++      typeHint:
++          'auto | stealth-first | speed-first | compatibility-first [lovitus 专有]',
++      descZh:
++          '【lovitus/easytier 专有】传输协议优先级预设。默认行为：省略时 Bettbox 默认即为 auto（stealth-fallback），无需配置任何参数，对 tcp://host:端口 会自动优先握手 quic-hy2（UDP 端口+4，如 :11014）-> 400ms Happy-Eyeballs 回退 tls-stealth（TCP 端口+4）-> 对端为官方原版时回退兼容协议 tcp(:端口)。设为 stealth-first 则严格仅走隐蔽协议绝不发原版明文包；compatibility-first 则原版协议优先；亦支持逗号列表如 quic-hy2,tls-stealth,tcp。',
++      descEn:
++          '[lovitus/easytier exclusive] Transport priority preset. Default behavior when omitted is auto (stealth-fallback): tcp://host:port peers automatically negotiate quic-hy2 (UDP port+4, e.g. :11014) -> 400ms Happy-Eyeballs tls-stealth (TCP port+4) -> compatible vanilla tcp(:port). Use stealth-first to strictly block unmasked fallback, compatibility-first for vanilla first, or a CSV list such as quic-hy2,tls-stealth,tcp.',
++      snippet: 'transport-priority: auto',
++    ),
++    const NodeFieldSpec(
++      key: 'peers (quic-hy2://)',
++      targetKey: 'peers',
++      category: NodeReferenceCategory.network,
++      typeHint: '-p quic-hy2:// [lovitus 专有]',
++      descZh:
++          '【lovitus/easytier 专有 -p 参数】显式指定 QUIC-Hy2 隐蔽对端（兼容简写 hy2://，省略端口默认 11014）。默认行为：采用真实 TLS 1.3 HTTP/3（h3）+ EKM 会话绑定双向鉴权，并按 network-name 自动派生确定性 SNI，零域名/证书开箱即用。可选查询参数：?stealth=salamander（8 字节 BLAKE2b 全包 UDP 混淆，默认 h3）、?sni=<域名>（覆盖自动 SNI）、?profile=hybrid-stream（跨境高丢包多流加速，默认 auto/jitter-bbr）、?rx_mbps=<N> / ?tx_mbps=<N>（通告下行上限或启用本地 Brutal 定速）及 ?peer-public-key=。点击 + 可直接追加到 peers 列表。',
++      descEn:
++          '[lovitus/easytier exclusive -p URI] Explicit QUIC-Hy2 stealth peer (alias hy2://, default port 11014). Default behavior: TLS 1.3 HTTP/3 (h3) with RFC 8446 EKM mutual auth and deterministic auto-SNI derived from network-name (zero domain/cert setup). Optional query params: ?stealth=salamander (8-byte BLAKE2b full-packet UDP obfuscation, default h3), ?sni=<domain>, ?profile=hybrid-stream (default auto/jitter-bbr), ?rx_mbps=<N> / ?tx_mbps=<N> (Brutal rate signaling), and ?peer-public-key=. Tap + to append under peers.',
++      snippet:
++          'peers:\n  - "quic-hy2://peer.example.com:11014?stealth=salamander"',
++    ),
++    const NodeFieldSpec(
++      key: 'peers (tls-stealth://)',
++      targetKey: 'peers',
++      category: NodeReferenceCategory.network,
++      typeHint: '-p tls-stealth:// [lovitus 专有]',
++      descZh:
++          '【lovitus/easytier 专有 -p 参数】显式指定 TLS-Stealth 隐蔽对端（兼容简写 stealth-tls://，省略端口默认 11014，适合 UDP 被封禁或严苛运营商 QoS 网络）。默认行为：采用真实 TLS 1.3（h2,http/1.1 双 ALPN）+ 自动派生确定性 SNI + EKM 会话密钥绑定双向鉴权。可选查询参数：?sni=<域名>（自定义 TLS SNI）、?alpn=h2 或 http1.1（指定 ALPN，默认 h2,http/1.1）及 ?peer-public-key=（注意切勿前置终止外层 TLS 的七层 CDN）。点击 + 可直接追加到 peers 列表。',
++      descEn:
++          '[lovitus/easytier exclusive -p URI] Explicit TLS-Stealth peer for UDP-blocked networks (alias stealth-tls://, default port 11014). Default behavior: TLS 1.3 (h2,http/1.1 ALPN) with deterministic auto-SNI and RFC 8446 EKM mutual auth. Optional query params: ?sni=<domain>, ?alpn=h2 or http1.1 (default h2,http/1.1), and ?peer-public-key= (do not place behind an L7 TLS-terminating CDN). Tap + to append under peers.',
++      snippet: 'peers:\n  - "tls-stealth://peer.example.com:11014"',
++    ),
+     const NodeFieldSpec(
+       key: 'hostname',
+       category: NodeReferenceCategory.basic,
+diff --git a/test/views/profiles/node_templates_test.dart b/test/views/profiles/node_templates_test.dart
+index 9f3634f..46b7e57 100644
+--- a/test/views/profiles/node_templates_test.dart
++++ b/test/views/profiles/node_templates_test.dart
+@@ -237,7 +237,7 @@ void main() {
+ 
+           for (final field in spec.fields) {
+             if (!field.autoManaged && field.snippet != null) {
+-              expect(field.snippet, contains('${field.key}:'));
++              expect(field.snippet, contains('${field.yamlKey}:'));
+               final parsedSnippet = loadYaml(field.snippet!);
+               expect(
+                 parsedSnippet,
+@@ -305,6 +305,54 @@ void main() {
+       expect(content, contains('disable-relay-kcp: true'));
+       expect(content, contains('relay-network-whitelist: ""'));
+     });
++
++    test(
++      'EasyTier reference documents lovitus-exclusive transport-priority and quic-hy2 / tls-stealth -p params',
++      () {
++        final byKey = {
++          for (final field in easytierProtocolSpec.fields) field.key: field,
++        };
++        final tp = byKey['transport-priority'];
++        final hy2 = byKey['peers (quic-hy2://)'];
++        final tlsStealth = byKey['peers (tls-stealth://)'];
++
++        expect(tp, isNotNull);
++        expect(tp!.snippet, 'transport-priority: auto');
++        expect(tp.descZh, contains('lovitus/easytier 专有'));
++        expect(tp.descZh, contains('auto'));
++        expect(tp.descEn, contains('lovitus/easytier exclusive'));
++
++        expect(hy2, isNotNull);
++        expect(hy2!.targetKey, 'peers');
++        expect(hy2.yamlKey, 'peers');
++        expect(hy2.descZh, contains('lovitus/easytier 专有'));
++        expect(hy2.descZh, contains('salamander'));
++        expect(hy2.snippet, contains('quic-hy2://'));
++
++        expect(tlsStealth, isNotNull);
++        expect(tlsStealth!.targetKey, 'peers');
++        expect(tlsStealth.yamlKey, 'peers');
++        expect(tlsStealth.descZh, contains('lovitus/easytier 专有'));
++        expect(tlsStealth.snippet, contains('tls-stealth://'));
++
++        final stealthPreset = easytierProtocolSpec.presets.firstWhere(
++          (preset) => preset.id == 'et-lovitus-stealth',
++        );
++        expect(stealthPreset.isExhaustive, isFalse);
++        expect(stealthPreset.titleZh, contains('lovitus'));
++        for (final zh in const [true, false]) {
++          final yamlText = stealthPreset.buildContent(
++            hostname: 'bettbox-test',
++            zh: zh,
++          );
++          expect(yamlText, contains('transport-priority: auto'));
++          expect(yamlText, contains('quic-hy2://'));
++          expect(yamlText, contains('tls-stealth://'));
++          final parsed = loadYaml(yamlText) as YamlMap;
++          expect(parsed['transport-priority'], 'auto');
++        }
++      },
++    );
+   });
+ 
+   group('AddNodeView WARP-tier protocol entries & Manual input YAML mode', () {
+@@ -641,5 +689,79 @@ void main() {
+         await settle(tester, 2);
+       },
+     );
++
++    testWidgets(
++      'EasyTier peers (quic-hy2://) and peers (tls-stealth://) + buttons append cleanly inside existing peers list',
++      (tester) async {
++        tester.view.physicalSize = const Size(1000, 860);
++        tester.view.devicePixelRatio = 1;
++        addTearDown(tester.view.reset);
++
++        String? savedContent;
++        final starter = easytierProtocolSpec.starterTemplate(
++          const Locale('zh', 'CN'),
++          hostname: 'bettbox-desktop',
++        );
++        await tester.pumpWidget(
++          _wrapWithApp(
++            (context) => buildNodeEditorPage(
++              context,
++              title: 'EasyTier',
++              content: starter,
++              defaultContent: starter,
++              allowSaveUnmodified: true,
++              spec: easytierProtocolSpec,
++              onSave: (_, _, text) => savedContent = text,
++            ),
++            width: 1000,
++          ),
++        );
++        await settle(tester);
++
++        // Filter field reference to quic-hy2:// and tap its + button.
++        final searchBox = find.descendant(
++          of: find.byType(NodeConfigReferenceView),
++          matching: find.byType(TextField),
++        );
++        await tester.enterText(searchBox.first, 'peers (quic-hy2://)');
++        await tester.pumpAndSettle();
++
++        final insertButtons = find.byTooltip('插入到编辑器');
++        if (insertButtons.evaluate().isEmpty) {
++          final refScrollable = find.descendant(
++            of: find.byType(NodeConfigReferenceView),
++            matching: find.byWidgetPredicate(
++              (widget) =>
++                  widget is Scrollable &&
++                  widget.axisDirection == AxisDirection.down,
++            ),
++          );
++          await tester.scrollUntilVisible(
++            insertButtons,
++            180,
++            scrollable: refScrollable.first,
++          );
++        }
++        expect(insertButtons, findsOneWidget);
++        await tester.ensureVisible(insertButtons.first);
++        await tester.pumpAndSettle();
++        await tester.tap(insertButtons.first);
++        await settle(tester, 2);
++
++        await tester.tap(find.byIcon(Icons.save_sharp));
++        await tester.pump();
++
++        expect(savedContent, isNotNull);
++        final parsed = loadYaml(savedContent!) as YamlMap;
++        final peers = parsed['peers'] as YamlList;
++        expect(peers.length, 2);
++        expect(peers.first.toString(), contains('quic-hy2://'));
++        expect(peers.last.toString(), contains('tcp://public.easytier.top:11010'));
++        expect(parsed['udp'], isTrue);
++
++        await tester.pumpWidget(const SizedBox.shrink());
++        await settle(tester, 2);
++      },
++    );
+   });
+ }
+-- 
+2.47.0.windows.2
+

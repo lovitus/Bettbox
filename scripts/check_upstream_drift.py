@@ -6,7 +6,7 @@ Two operating modes:
 * ``release-gate``: 100% local, zero-network, deterministic fail-closed check run inside
   ``sync-build-release.yml`` on the pristine upstream tag checkout right BEFORE
   ``scripts/apply-upstream-patches.py``. Fails non-zero if upstream appears to have
-  natively adopted any of patches 0001-0008 or broken reviewed adaptation anchors.
+  natively adopted any of patches 0001-0009 or broken reviewed adaptation anchors.
 * ``full``: Weekly / on-demand drift audit against ``appshubcc/Bettbox@main`` and
   ``MetaCubeX/mihomo@Meta``. Runs semantic overlap detection, a dry-run patch apply +
   ``patch-app-links.sh`` + ``verify-source.sh`` gate in an isolated temporary copy,
@@ -55,6 +55,7 @@ PATCH_SPECS: tuple[tuple[str, str, str], ...] = (
     ("0006", "easytier-readiness-and-status", "0006-feat-easytier-readiness-and-status.patch"),
     ("0007", "easytier-relay-control", "0007-feat-easytier-relay-control.patch"),
     ("0008", "manual-input-protocol-catalog", "0008-feat-nodes-manual-input-protocol-catalog.patch"),
+    ("0009", "easytier-stealth-transports", "0009-feat-easytier-stealth-transports.patch"),
 )
 
 MIHOMO_PR_2627_API = "https://api.github.com/repos/MetaCubeX/mihomo/pulls/2627"
@@ -721,6 +722,57 @@ def _check_0008_manual_input_protocol_catalog(root: Path, res: PatchCheckResult)
                 )
 
 
+def _check_0009_easytier_stealth_transports(root: Path, res: PatchCheckResult) -> None:
+    for created_rel in (
+        "core/Clash.Meta/component/easytier/stealth.go",
+        "core/Clash.Meta/component/easytier/stealth_test.go",
+        "core/Clash.Meta/adapter/outbound/easytier_stealth_test.go",
+    ):
+        if (root / created_rel).is_file():
+            res.mark_overlap(f"Pristine upstream already provides `{created_rel}`", created_rel)
+
+    tokens = (
+        "transport-priority",
+        "transport_priority",
+        "TransportPriority",
+        "quic-hy2",
+        "tls-stealth",
+        "StealthRegistry",
+        "ServicesWithStealth",
+        "RenderTOMLWithStealth",
+    )
+    for rel in (
+        "core/Clash.Meta/component/easytier/platform.go",
+        "core/Clash.Meta/component/easytier/toml.go",
+        "core/Clash.Meta/adapter/outbound/easytier.go",
+        "core/Clash.Meta/adapter/outbound/easytier_stub.go",
+    ):
+        text = read_text_lf(root / rel)
+        if text is None:
+            continue
+        found = [tok for tok in tokens if tok in text]
+        if found:
+            res.mark_overlap(
+                f"Pristine `{rel}` already defines EasyTier stealth-transport symbol(s): {', '.join(found)}",
+                rel,
+            )
+
+    if res.overlap_detected:
+        return
+
+    plat_rel = "core/Clash.Meta/component/easytier/platform.go"
+    plat_text = read_text_lf(root / plat_rel)
+    if plat_text is None:
+        res.mark_conflict(f"Expected file missing: `{plat_rel}`", plat_rel)
+    else:
+        missing = [a for a in ("func Services(", "func (s SocketFactory) ConnectTCP(") if a not in plat_text]
+        if missing:
+            res.mark_conflict(
+                f"`{plat_rel}` is missing expected anchor(s): {', '.join(missing)}",
+                plat_rel,
+            )
+
+
 def check_pristine_semantic_overlap(pristine_dir: Path) -> list[PatchCheckResult]:
     """Run deterministic, zero-network semantic overlap & anchor checks on a pristine upstream tree."""
     results = _make_initial_results()
@@ -732,6 +784,7 @@ def check_pristine_semantic_overlap(pristine_dir: Path) -> list[PatchCheckResult
     _check_0006_easytier_readiness_and_status(pristine_dir, results["0006"])
     _check_0007_easytier_relay_control(pristine_dir, results["0007"])
     _check_0008_manual_input_protocol_catalog(pristine_dir, results["0008"])
+    _check_0009_easytier_stealth_transports(pristine_dir, results["0009"])
     return [results[pid] for pid, _, _ in PATCH_SPECS]
 
 
@@ -855,7 +908,7 @@ def run_dry_run_apply_gate(
                 by_id["0001"].add_file(f)
             _reset_worktree(work_dir)
 
-        # 2. Apply 0002..0008 sequentially, recovering after any failure so every patch is checked.
+        # 2. Apply 0002..0009 sequentially, recovering after any failure so every patch is checked.
         for patch_path in patches[1:]:
             pid = patch_path.name[:4]
             proc = _run_cmd(["git", "am", "--3way", str(patch_path)], work_dir)
@@ -871,7 +924,7 @@ def run_dry_run_apply_gate(
                     by_id[pid].add_file(f)
                 _reset_worktree(work_dir)
 
-        # 3. Check patch-app-links.sh (and verify-source.sh when all 8 patches applied cleanly).
+        # 3. Check patch-app-links.sh (and verify-source.sh when all patches applied cleanly).
         if not bash_exe:
             gate.details.append("`bash` not found on PATH; skipped patch-app-links.sh and verify-source.sh")
             return gate
@@ -902,7 +955,7 @@ def run_dry_run_apply_gate(
                 )
                 if verify_proc.returncode == 0:
                     gate.verify_source_ok = True
-                    gate.details.append("All 8 patches, patch-app-links.sh, and verify-source.sh passed cleanly.")
+                    gate.details.append(f"All {len(patches)} patches, patch-app-links.sh, and verify-source.sh passed cleanly.")
                 else:
                     gate.verify_source_ok = False
                     err_lines = [

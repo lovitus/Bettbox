@@ -186,6 +186,14 @@ CLEAN_V1206_FILES: dict[str, str] = {
         "\tNetworkName string\n"
         "}\n"
     ),
+    "core/Clash.Meta/component/easytier/platform.go": (
+        "package easytier\n\n"
+        "func Services(d C.Dialer) platform.Services { return platform.Services{} }\n\n"
+        "type SocketFactory struct{ Dialer C.Dialer }\n\n"
+        "func (s SocketFactory) ConnectTCP(ctx context.Context, options platform.TCPConnectOptions) (net.Conn, error) {\n"
+        "\treturn nil, nil\n"
+        "}\n"
+    ),
 }
 
 CLEAN_MIHOMO_FILES: dict[str, str] = {
@@ -270,11 +278,12 @@ class CleanTreeAndReleaseGateTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(json_path.read_text(encoding="utf-8"))
         self.assertFalse(data["actionable"])
-        self.assertEqual([p["status"] for p in data["patches"]], [DRIFT.STATUS_OK] * 8)
+        self.assertEqual([p["status"] for p in data["patches"]], [DRIFT.STATUS_OK] * 9)
         md = md_path.read_text(encoding="utf-8")
         self.assertIn("CLEAN", md)
         self.assertIn("| `0007` | `easytier-relay-control` | `OK` |", md)
         self.assertIn("| `0008` | `manual-input-protocol-catalog` | `OK` |", md)
+        self.assertIn("| `0009` | `easytier-stealth-transports` | `OK` |", md)
 
 
 class SyntheticOverlapTests(unittest.TestCase):
@@ -425,6 +434,24 @@ class SyntheticOverlapTests(unittest.TestCase):
                 self.assertEqual(status_map(report)["0008"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
                 self.assertTrue(report.actionable)
 
+    def test_0009_easytier_stealth_transports_overlap_and_anchor_drift(self):
+        cases = [
+            ("core/Clash.Meta/component/easytier/stealth.go", "package easytier\n"),
+            ("core/Clash.Meta/component/easytier/toml.go", CLEAN_V1206_FILES["core/Clash.Meta/component/easytier/toml.go"] + "\n// transport-priority\n"),
+            ("core/Clash.Meta/adapter/outbound/easytier.go", CLEAN_V1206_FILES["core/Clash.Meta/adapter/outbound/easytier.go"] + "\n// quic-hy2\n"),
+        ]
+        for rel, content in cases:
+            with self.subTest(rel=rel):
+                report = self._run_with_mutation(rel, content)
+                self.assertEqual(status_map(report)["0009"].status, DRIFT.STATUS_OVERLAP_ADOPTED)
+                self.assertTrue(report.actionable)
+
+        drifted_plat = CLEAN_V1206_FILES["core/Clash.Meta/component/easytier/platform.go"].replace(
+            "ConnectTCP(", "DialStream("
+        )
+        report = self._run_with_mutation("core/Clash.Meta/component/easytier/platform.go", drifted_plat)
+        self.assertEqual(status_map(report)["0009"].status, DRIFT.STATUS_APPLY_CONFLICT)
+
     def test_release_gate_cli_exits_nonzero_on_adoption(self):
         tree = write_tree(
             self.tmp / "adopted",
@@ -451,7 +478,7 @@ class MihomoUpstreamTests(unittest.TestCase):
         self.assertFalse(report.actionable)
         self.assertEqual(report.mihomo.adopted_patches, [])
         self.assertEqual(report.mihomo.notices, [])
-        self.assertEqual([p.status for p in report.patches], [DRIFT.STATUS_OK] * 8)
+        self.assertEqual([p.status for p in report.patches], [DRIFT.STATUS_OK] * 9)
 
     def test_mihomo_pr_2627_merged_via_api_marks_0001_adopted(self):
         mihomo = write_tree(self.tmp / "mihomo_pr", CLEAN_MIHOMO_FILES)

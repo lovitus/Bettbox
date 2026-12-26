@@ -21,6 +21,8 @@ PATCH_SUBJECTS=(
   "feat(easytier): expose native disable-relay-data, disable-relay-kcp, and relay-network-whitelist flags"
   # 0008-feat-nodes-manual-input-protocol-catalog.patch
   "feat(nodes): add 22-protocol YAML template catalog and live protocol switcher for manual input"
+  # 0009-feat-easytier-stealth-transports.patch
+  "feat(easytier): support lovitus quic-hy2 and tls-stealth peer transports with auto priority"
 )
 BUILDER_LINK_SUBJECT='chore(builder): point updates and releases to lovitus/Bettbox'
 
@@ -69,6 +71,11 @@ PATCHED_FILES=(
   'core/profile/node_templates_catalog_test.go'
   'lib/views/profiles/node_templates_catalog_extra.dart'
   'lib/views/profiles/node_templates_catalog_mainstream.dart'
+  # --- Patch 0009: lovitus/easytier quic-hy2 & tls-stealth peer transports (also easytier.go, easytier_stub.go, toml.go, editor, node_reference_view, node_templates_*) ---
+  'core/Clash.Meta/adapter/outbound/easytier_stealth_test.go'
+  'core/Clash.Meta/component/easytier/platform.go'
+  'core/Clash.Meta/component/easytier/stealth.go'
+  'core/Clash.Meta/component/easytier/stealth_test.go'
   # --- Builder repository link rewrite ---
   'lib/common/constant.dart'
   'lib/views/about.dart'
@@ -134,6 +141,18 @@ FEATURE_ANCHORS=(
   'lib/views/profiles/node_reference_view.dart::final List<NodeProtocolSpec>? availableSpecs;'
   'lib/views/profiles/nodes.dart::bool enableProtocolSelector = false,'
   'core/profile/node_templates_catalog_test.go::func TestAll22DartNodeProtocolTemplatesParseCleanly('
+  # --- Patch 0009: lovitus/easytier quic-hy2 & tls-stealth peer transports anchors ---
+  'core/Clash.Meta/component/easytier/stealth.go::func ParseTransportPriority('
+  'core/Clash.Meta/component/easytier/stealth.go::func dialQUICHy2('
+  'core/Clash.Meta/component/easytier/stealth.go::func dialTLSStealth('
+  'core/Clash.Meta/component/easytier/platform.go::func ServicesWithStealth('
+  'core/Clash.Meta/component/easytier/toml.go::func (c Config) RenderTOMLWithStealth('
+  'core/Clash.Meta/adapter/outbound/easytier.go::proxy:"transport-priority,omitempty"'
+  'core/Clash.Meta/adapter/outbound/easytier_stub.go::proxy:"transport-priority,omitempty"'
+  "lib/views/profiles/node_templates_data.dart::key: 'transport-priority'"
+  "lib/views/profiles/node_templates_data.dart::key: 'peers (quic-hy2://)'"
+  "lib/views/profiles/node_templates_data.dart::key: 'peers (tls-stealth://)'"
+  "lib/views/profiles/node_templates_data.dart::id: 'et-lovitus-stealth'"
 )
 # ==============================================================================
 
@@ -166,9 +185,9 @@ if grep -Fq cap_sys_ptrace "${LINUX_CAP_FILES[@]}"; then
   echo 'unexpected Linux process tracing capability (cap_sys_ptrace)' >&2
   exit 1
 fi
-# The retired lovitus/easytier stealth wrapper must not come back through the templates.
-if grep -Fq 'stealth-' lib/views/profiles/node_templates_*.dart; then
-  echo 'retired EasyTier stealth fields found in node templates' >&2
+# The retired lovitus/easytier v3 stealth wrapper must not come back through the templates.
+if grep -Eq 'stealth-window-secs|stealth-protocols|policy_proxy|underlay-candidate-guard' lib/views/profiles/node_templates_*.dart; then
+  echo 'retired EasyTier v3 stealth fields found in node templates' >&2
   exit 1
 fi
 actual_files="$(git diff --name-only "${upstream_commit}..HEAD" | LC_ALL=C sort)"

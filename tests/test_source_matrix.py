@@ -152,7 +152,7 @@ class SourceMatrix(unittest.TestCase):
 
     def test_patch_series_manifest_matches_patch_files(self):
         patch_files = sorted((REPO_ROOT / "patches").glob("*.patch"))
-        self.assertEqual(len(patch_files), 8)
+        self.assertEqual(len(patch_files), 9)
 
         script_text = SCRIPT.read_text(encoding="utf-8")
         subjects_block = script_text.split("PATCH_SUBJECTS=(\n", 1)[1].split("\n)", 1)[0]
