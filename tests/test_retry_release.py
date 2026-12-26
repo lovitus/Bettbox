@@ -54,6 +54,7 @@ class RetryReleaseTest(unittest.TestCase):
 
     def test_signing_runner_unavailable(self):
         for job_name in (
+            'v1 / Build and sign macOS DMGs',
             'v1 / Package and sign macOS arm64 slim',
             'v1 / Sign and notarize macOS arm64 slim',
             'v1 / Sign Android APKs',
