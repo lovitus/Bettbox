@@ -143,6 +143,7 @@ FEATURE_ANCHORS=(
   'core/profile/node_templates_catalog_test.go::func TestAll22DartNodeProtocolTemplatesParseCleanly('
   # --- Patch 0009: lovitus/easytier quic-hy2 & tls-stealth peer transports anchors ---
   'core/Clash.Meta/component/easytier/stealth.go::func ParseTransportPriority('
+  'core/Clash.Meta/component/easytier/stealth.go::func (r *StealthRegistry) DialDirectTCP('
   'core/Clash.Meta/component/easytier/stealth.go::func dialQUICHy2('
   'core/Clash.Meta/component/easytier/stealth.go::func dialTLSStealth('
   'core/Clash.Meta/component/easytier/platform.go::func ServicesWithStealth('
